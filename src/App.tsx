@@ -146,6 +146,68 @@ const RTC_CONFIG: RTCConfiguration = {
   iceCandidatePoolSize: 10,
 };
 
+// Tune Opus codec SDP for natural, studio-clear mobile voice (FEC packet-loss recovery + 64kbps + 48kHz + no choppy DTX)
+function optimizeOpusSdp(sdp: string): string {
+  if (!sdp) return sdp;
+  try {
+    const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
+    const lines = sdp.split(eol);
+    let opusPayloadType: string | null = null;
+    let rtpmapIndex = -1;
+
+    for (let i = 0; i < lines.length; i++) {
+      const match = lines[i].match(/^a=rtpmap:(\d+)\s+opus\/48000\/2/i);
+      if (match) {
+        opusPayloadType = match[1];
+        rtpmapIndex = i;
+        break;
+      }
+    }
+
+    if (!opusPayloadType) return sdp;
+
+    const desiredParams: Record<string, string> = {
+      minptime: '10',
+      useinbandfec: '1',
+      maxaveragebitrate: '64000',
+      maxplaybackrate: '48000',
+      stereo: '0',
+      'sprop-stereo': '0',
+      dtx: '0',
+    };
+
+    const fmtpPrefix = `a=fmtp:${opusPayloadType} `;
+    const fmtpIndex = lines.findIndex((l) => l.startsWith(fmtpPrefix));
+
+    if (fmtpIndex !== -1) {
+      const existingRaw = lines[fmtpIndex].slice(fmtpPrefix.length).trim();
+      const paramMap = new Map<string, string>();
+      existingRaw.split(';').forEach((part) => {
+        const trimmed = part.trim();
+        if (!trimmed) return;
+        const eqIdx = trimmed.indexOf('=');
+        if (eqIdx > 0) {
+          paramMap.set(trimmed.slice(0, eqIdx).trim(), trimmed.slice(eqIdx + 1).trim());
+        }
+      });
+      Object.entries(desiredParams).forEach(([k, v]) => paramMap.set(k, v));
+      const merged = Array.from(paramMap.entries())
+        .map(([k, v]) => `${k}=${v}`)
+        .join(';');
+      lines[fmtpIndex] = `${fmtpPrefix}${merged}`;
+    } else if (rtpmapIndex !== -1) {
+      const merged = Object.entries(desiredParams)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(';');
+      lines.splice(rtpmapIndex + 1, 0, `${fmtpPrefix}${merged}`);
+    }
+
+    return lines.join(eol);
+  } catch {
+    return sdp;
+  }
+}
+
 function formatCallDuration(totalSeconds: number): string {
   const mins = Math.floor(totalSeconds / 60);
   const secs = totalSeconds % 60;
@@ -534,7 +596,7 @@ function LetsTalkAppContent() {
   // In-call UI & WebRTC hardware toggles
   const [isMuted, setIsMuted] = useState(false);
   const [isSpeakerOn, setIsSpeakerOn] = useState(true);
-  const [isLoudBoost, setIsLoudBoost] = useState(true);
+  const [isLoudBoost, setIsLoudBoost] = useState(false);
   const [isNoiseCut, setIsNoiseCut] = useState(true);
   const [isLowLight, setIsLowLight] = useState(false);
   const [isAudioOnly, setIsAudioOnly] = useState(false);
@@ -564,13 +626,17 @@ function LetsTalkAppContent() {
   const callDocUnsubRef = useRef<(() => void) | null>(null);
   const candidatesUnsubRef = useRef<(() => void) | null>(null);
   const micAnalyserTimerRef = useRef<number | null>(null);
+  const remoteSourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const remoteCompressorNodeRef = useRef<DynamicsCompressorNode | null>(null);
   const remoteGainNodeRef = useRef<GainNode | null>(null);
+  const boostedStreamRef = useRef<MediaStream | null>(null);
   const isCallDocReadyRef = useRef<boolean>(false);
   const outgoingIceQueueRef = useRef<
     Array<{ candidate: string; sdpMid: string; sdpMLineIndex: number }>
   >([]);
   const pendingRemoteCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
   const handledCallIdsRef = useRef<Set<string>>(new Set());
+  const endActiveCallRef = useRef<() => void>(() => {});
 
   // 1. Listen to Firebase Auth state & load user's cloud @username profile + contacts
   useEffect(() => {
@@ -1146,8 +1212,28 @@ function LetsTalkAppContent() {
     if (remoteAudioRef.current) {
       remoteAudioRef.current.srcObject = null;
     }
+    try {
+      remoteSourceNodeRef.current?.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+    try {
+      remoteCompressorNodeRef.current?.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+    try {
+      remoteGainNodeRef.current?.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+    remoteSourceNodeRef.current = null;
+    remoteCompressorNodeRef.current = null;
+    remoteGainNodeRef.current = null;
+    boostedStreamRef.current = null;
     setHasLocalVideoStream(false);
     setHasRemoteVideoStream(false);
+    setIsLoudBoost(false);
     setCallStatus('idle');
     setCallSeconds(0);
     setActiveCallId(null);
@@ -1157,7 +1243,7 @@ function LetsTalkAppContent() {
     pendingRemoteCandidatesRef.current = [];
   };
 
-  // Attach local & remote MediaStreams to video/audio DOM elements whenever screen or stream changes
+  // Attach local & remote MediaStreams to video/audio DOM elements (native hardware AEC playback by default)
   useEffect(() => {
     if (localVideoRef.current && localStreamRef.current) {
       localVideoRef.current.srcObject = localStreamRef.current;
@@ -1165,29 +1251,113 @@ function LetsTalkAppContent() {
     }
     if (remoteVideoRef.current && remoteStreamRef.current) {
       remoteVideoRef.current.srcObject = remoteStreamRef.current;
+      remoteVideoRef.current.muted = true;
       remoteVideoRef.current.play().catch(() => {});
     }
     if (remoteAudioRef.current && remoteStreamRef.current) {
       remoteAudioRef.current.srcObject = remoteStreamRef.current;
-      const webAudioRunning =
+      remoteAudioRef.current.volume = 1.0;
+      const boostChainActive =
+        isLoudBoost &&
         Boolean(remoteGainNodeRef.current) &&
         audioCtxRef.current?.state === 'running';
-      remoteAudioRef.current.muted = !isSpeakerOn || webAudioRunning;
+      remoteAudioRef.current.muted = !isSpeakerOn || boostChainActive;
       remoteAudioRef.current.play().catch(() => {});
     }
-  }, [activeScreen, hasLocalVideoStream, hasRemoteVideoStream, isSpeakerOn, callStatus]);
+  }, [activeScreen, hasLocalVideoStream, hasRemoteVideoStream, isSpeakerOn, isLoudBoost, callStatus]);
 
-  // Adjust Web Audio 200% Loud Volume Boost dynamically
+  // Optional 2x Loud Boost with DynamicsCompressorNode limiter (OFF by default to keep native hardware AEC crystal clear)
   useEffect(() => {
-    if (remoteGainNodeRef.current && audioCtxRef.current) {
-      const targetGain = !isSpeakerOn ? 0 : isLoudBoost ? 2.2 : 1.0;
-      remoteGainNodeRef.current.gain.setTargetAtTime(
-        targetGain,
-        audioCtxRef.current.currentTime,
-        0.05
-      );
+    const remoteMedia = remoteStreamRef.current;
+
+    if (!isLoudBoost) {
+      if (remoteGainNodeRef.current && audioCtxRef.current) {
+        remoteGainNodeRef.current.gain.setTargetAtTime(0, audioCtxRef.current.currentTime, 0.03);
+      }
+      if (remoteAudioRef.current) {
+        remoteAudioRef.current.muted = !isSpeakerOn;
+      }
+      return;
     }
-  }, [isLoudBoost, isSpeakerOn]);
+
+    if (!remoteMedia || remoteMedia.getAudioTracks().length === 0) return;
+
+    try {
+      const AudioContextClass =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioContextClass) return;
+
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioContextClass();
+      }
+      const ctx = audioCtxRef.current;
+
+      if (boostedStreamRef.current !== remoteMedia || !remoteGainNodeRef.current) {
+        try {
+          remoteSourceNodeRef.current?.disconnect();
+          remoteCompressorNodeRef.current?.disconnect();
+          remoteGainNodeRef.current?.disconnect();
+        } catch {
+          // Ignore disconnect errors
+        }
+
+        const source = ctx.createMediaStreamSource(remoteMedia);
+        const compressor = ctx.createDynamicsCompressor();
+        compressor.threshold.value = -18;
+        compressor.knee.value = 18;
+        compressor.ratio.value = 6;
+        compressor.attack.value = 0.005;
+        compressor.release.value = 0.15;
+
+        const gainNode = ctx.createGain();
+        gainNode.gain.value = isSpeakerOn ? 1.65 : 0;
+
+        source.connect(compressor);
+        compressor.connect(gainNode);
+        gainNode.connect(ctx.destination);
+
+        remoteSourceNodeRef.current = source;
+        remoteCompressorNodeRef.current = compressor;
+        remoteGainNodeRef.current = gainNode;
+        boostedStreamRef.current = remoteMedia;
+      }
+
+      const targetGain = isSpeakerOn ? 1.65 : 0;
+      ctx
+        .resume()
+        .then(() => {
+          if (ctx.state === 'running' && remoteGainNodeRef.current) {
+            remoteGainNodeRef.current.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.04);
+            if (remoteAudioRef.current) {
+              remoteAudioRef.current.muted = true;
+            }
+          }
+        })
+        .catch(() => {
+          if (remoteAudioRef.current) {
+            remoteAudioRef.current.muted = !isSpeakerOn;
+          }
+        });
+    } catch {
+      if (remoteAudioRef.current) {
+        remoteAudioRef.current.muted = !isSpeakerOn;
+      }
+    }
+  }, [isLoudBoost, isSpeakerOn, callStatus, activeScreen]);
+
+  // Apply Noise Cut toggle dynamically to the active microphone track
+  useEffect(() => {
+    const audioTrack = localStreamRef.current?.getAudioTracks()[0];
+    if (!audioTrack || typeof audioTrack.applyConstraints !== 'function') return;
+    audioTrack
+      .applyConstraints({
+        echoCancellation: true,
+        noiseSuppression: isNoiseCut,
+        autoGainControl: true,
+      })
+      .catch(() => {});
+  }, [isNoiseCut]);
 
   // Live Call Timer: Strictly ONLY counts seconds after the other user answers (callStatus === 'connected')
   useEffect(() => {
@@ -1332,6 +1502,8 @@ function LetsTalkAppContent() {
           echoCancellation: true,
           noiseSuppression: isNoiseCut,
           autoGainControl: true,
+          channelCount: { ideal: 1 },
+          sampleRate: { ideal: 48000 },
         },
         video:
           mode === 'video'
@@ -1507,43 +1679,14 @@ function LetsTalkAppContent() {
       }
       if (remoteVideoRef.current) {
         remoteVideoRef.current.srcObject = remoteMedia;
+        remoteVideoRef.current.muted = true;
         remoteVideoRef.current.play().catch(() => {});
       }
       if (remoteAudioRef.current) {
         remoteAudioRef.current.srcObject = remoteMedia;
+        remoteAudioRef.current.volume = 1.0;
         remoteAudioRef.current.muted = !isSpeakerOn;
         remoteAudioRef.current.play().catch(() => {});
-      }
-
-      // Wire Web Audio API 200% Loud Volume Boost on remote audio stream (safely unlocked on mobile)
-      try {
-        const AudioContextClass =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (AudioContextClass && remoteMedia.getAudioTracks().length > 0) {
-          if (!audioCtxRef.current) {
-            audioCtxRef.current = new AudioContextClass();
-          }
-          const ctx = audioCtxRef.current;
-          ctx.resume().then(() => {
-            if (remoteAudioRef.current && ctx.state === 'running') {
-              remoteAudioRef.current.muted = true;
-            }
-          }).catch(() => {});
-
-          const remoteSource = ctx.createMediaStreamSource(remoteMedia);
-          const highpass = ctx.createBiquadFilter();
-          highpass.type = 'highpass';
-          highpass.frequency.value = 110;
-          const gainNode = ctx.createGain();
-          gainNode.gain.value = !isSpeakerOn ? 0 : isLoudBoost ? 2.2 : 1.0;
-          remoteGainNodeRef.current = gainNode;
-          remoteSource.connect(highpass);
-          highpass.connect(gainNode);
-          gainNode.connect(ctx.destination);
-        }
-      } catch {
-        // Keep native <audio> element playing if Web Audio routing fails
       }
     };
 
@@ -1633,7 +1776,13 @@ function LetsTalkAppContent() {
         offerToReceiveAudio: true,
         offerToReceiveVideo: mode === 'video',
       });
-      await pc.setLocalDescription(offer);
+      const tunedOfferSdp = optimizeOpusSdp(offer.sdp || '');
+      try {
+        await pc.setLocalDescription({ type: offer.type, sdp: tunedOfferSdp });
+      } catch {
+        await pc.setLocalDescription(offer);
+      }
+      const finalOfferSdp = pc.localDescription?.sdp || offer.sdp || '';
 
       const safeCallerUsername =
         sanitizeUsername(myUsername).length >= 3
@@ -1654,7 +1803,7 @@ function LetsTalkAppContent() {
         calleeUsername: targetUsername,
         callType: mode,
         status: 'ringing',
-        offerSdp: (offer.sdp || '').slice(0, 65536),
+        offerSdp: finalOfferSdp.slice(0, 65536),
         answerSdp: '',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -1813,11 +1962,17 @@ function LetsTalkAppContent() {
       await flushPendingRemoteCandidates(pc);
 
       const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
+      const tunedAnswerSdp = optimizeOpusSdp(answer.sdp || '');
+      try {
+        await pc.setLocalDescription({ type: answer.type, sdp: tunedAnswerSdp });
+      } catch {
+        await pc.setLocalDescription(answer);
+      }
+      const finalAnswerSdp = pc.localDescription?.sdp || answer.sdp || '';
 
       await updateDoc(doc(db, 'calls', payload.callId), {
         status: 'connected',
-        answerSdp: (answer.sdp || '').slice(0, 65536),
+        answerSdp: finalAnswerSdp.slice(0, 65536),
         updatedAt: serverTimestamp(),
       });
     } catch (err) {
@@ -1867,6 +2022,54 @@ function LetsTalkAppContent() {
       }
     }
   };
+
+  endActiveCallRef.current = endActiveCall;
+
+  // Lock viewport scroll & support hardware Back button cleanly during full-screen Video Call
+  useEffect(() => {
+    if (activeScreen !== 'video-call') return;
+
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevBodyOverscroll = document.body.style.overscrollBehavior;
+    const prevBodyTouchAction = document.body.style.touchAction;
+
+    document.documentElement.style.overflow = 'hidden';
+    document.body.style.overflow = 'hidden';
+    document.body.style.overscrollBehavior = 'none';
+    document.body.style.touchAction = 'none';
+
+    let pushedHistory = false;
+    let exitedViaBack = false;
+    try {
+      window.history.pushState({ letstalkVideoCall: true }, '');
+      pushedHistory = true;
+    } catch {
+      // Ignore history restrictions in sandboxed iframes
+    }
+
+    const handlePopState = () => {
+      exitedViaBack = true;
+      endActiveCallRef.current();
+    };
+    window.addEventListener('popstate', handlePopState);
+
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      document.documentElement.style.overflow = prevHtmlOverflow;
+      document.body.style.overflow = prevBodyOverflow;
+      document.body.style.overscrollBehavior = prevBodyOverscroll;
+      document.body.style.touchAction = prevBodyTouchAction;
+
+      if (pushedHistory && !exitedViaBack && window.history.state?.letstalkVideoCall) {
+        try {
+          window.history.back();
+        } catch {
+          // Ignore history pop errors
+        }
+      }
+    };
+  }, [activeScreen]);
 
   // Real Hardware Microphone Mute Toggle
   const toggleMuteCall = () => {
@@ -3814,211 +4017,286 @@ function LetsTalkAppContent() {
           )}
 
           {/* ======================================================
-              ACTIVE VIDEO CALL SCREEN (REAL WEBRTC + LIVE CAMERA)
+              ACTIVE VIDEO CALL SCREEN (FULL-SCREEN WHATSAPP / IMO STYLE)
+              Fixed edge-to-edge viewport, locked scroll, floating PiP & overlay controls
              ====================================================== */}
           {activeScreen === 'video-call' && (
             <motion.div
               key="screen-video"
-              initial={{ opacity: 0, y: 12 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -12 }}
-              transition={{ duration: 0.2 }}
-              className="max-w-3xl mx-auto bg-white rounded-[28px] overflow-hidden border border-blue-100"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.18 }}
+              className="fixed inset-0 z-[60] h-[100dvh] w-screen overflow-hidden overscroll-none touch-none select-none bg-slate-950"
             >
               <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
 
+              {/* Full-Screen Remote Video / Dark Atmospheric Calling Stage */}
               <div
-                className={`relative min-h-[500px] sm:min-h-[540px] flex flex-col justify-between p-5 transition-all overflow-hidden ${
-                  isLowLight ? 'bg-amber-50/70 brightness-110' : 'bg-[#F0F6FF]'
+                className={`relative w-full h-full overflow-hidden ${
+                  isLowLight ? 'brightness-115 contrast-105' : ''
                 }`}
               >
-                {/* Remote Video Stream Background (if remote peer video is active) */}
-                {hasRemoteVideoStream && !isAudioOnly && (
+                {hasRemoteVideoStream && !isAudioOnly ? (
                   <video
                     ref={remoteVideoRef}
+                    muted
                     autoPlay
                     playsInline
                     className="absolute inset-0 w-full h-full object-cover z-0"
                   />
+                ) : (
+                  <div className="absolute inset-0 z-0 bg-gradient-to-b from-slate-900 via-[#0B162C] to-slate-950 flex flex-col items-center justify-center px-6 text-center pb-24">
+                    <div
+                      className={`w-28 h-28 rounded-full ${selectedContact.avatarColor} text-white font-extrabold text-4xl flex items-center justify-center ring-8 ring-white/15 shadow-2xl`}
+                    >
+                      {selectedContact.initial}
+                    </div>
+                    <h3 className="mt-5 text-2xl font-extrabold text-white tracking-tight">
+                      {selectedContact.name}
+                    </h3>
+                    <p className="mt-1 text-xs font-mono font-semibold text-blue-300">
+                      {formatUsername(selectedContact.username)}
+                    </p>
+                    <p className="mt-2 text-sm font-semibold text-slate-300">
+                      {isAudioOnly
+                        ? 'Audio-Only Mode'
+                        : callStatus === 'connected'
+                        ? 'Connected • Waiting for video...'
+                        : callStatus === 'failed'
+                        ? 'Call Not Connected'
+                        : 'Calling...'}
+                    </p>
+                  </div>
                 )}
 
-                {/* Top Call Status Bar */}
-                <div className="relative z-10 flex items-center justify-between px-4 py-3 rounded-2xl bg-white/95 backdrop-blur-md border border-blue-100">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="font-extrabold text-[#111827] text-sm truncate">
-                      {selectedContact.name}
-                    </span>
-                    <span className="text-xs font-mono text-[#0066FF] truncate">
-                      {formatUsername(selectedContact.username)}
-                    </span>
-                  </div>
-                  <span
-                    className={`font-mono tabular-nums font-bold text-xs shrink-0 ${
-                      callStatus === 'failed' ? 'text-rose-600' : 'text-[#10B981]'
-                    }`}
-                  >
-                    {callStatus === 'connected'
-                      ? `HD • ${formatCallDuration(callSeconds)}`
-                      : callStatus === 'failed'
-                      ? 'Failed'
-                      : 'Ringing...'}
-                  </span>
-                </div>
-
-                {/* Center Stage: Remote Contact Avatar (when remote video not yet streaming) + Local Live Camera PiP */}
-                <div className="relative z-10 my-auto py-6 flex flex-col items-center justify-center text-center">
-                  {(!hasRemoteVideoStream || isAudioOnly) && (
-                    <>
-                      <div
-                        className={`w-28 h-28 rounded-full ${selectedContact.avatarColor} text-white font-extrabold text-4xl flex items-center justify-center ring-8 ring-white/70`}
-                      >
-                        {selectedContact.initial}
-                      </div>
-                      <h3 className="mt-3 text-xl font-extrabold text-[#111827]">
-                        {selectedContact.name}
-                      </h3>
-                      <p className="text-xs font-semibold text-[#0066FF] mt-0.5">
-                        {isAudioOnly
-                          ? 'Audio-Only Low Data Mode'
-                          : callStatus === 'connected'
-                          ? 'Connected • Live Video Call'
-                          : callStatus === 'failed'
-                          ? 'Call Not Connected'
-                          : 'Ringing contact...'}
-                      </p>
-                    </>
-                  )}
-
-                  {mediaNotice && (
-                    <div
-                      className={`mt-3 px-3.5 py-2 rounded-2xl text-xs font-semibold max-w-sm ${
-                        callStatus === 'failed'
-                          ? 'bg-rose-50 text-rose-700 border border-rose-200'
-                          : 'bg-white/90 text-[#0066FF] border border-blue-100'
-                      }`}
-                    >
-                      {mediaNotice}
-                    </div>
-                  )}
-
-                  {/* Local PiP Live Camera Feed */}
-                  <div className="mt-5 sm:mt-0 sm:absolute sm:bottom-2 sm:right-2 w-32 sm:w-40 h-44 sm:h-48 rounded-2xl bg-slate-900 border-2 border-white shadow-md overflow-hidden flex flex-col justify-between relative">
-                    {hasLocalVideoStream && !isCameraOff && !isAudioOnly ? (
-                      <video
-                        ref={localVideoRef}
-                        autoPlay
-                        muted
-                        playsInline
-                        className={`absolute inset-0 w-full h-full object-cover ${
-                          cameraFacingMode === 'user' ? '-scale-x-100' : ''
-                        } ${isLowLight ? 'brightness-125 contrast-105' : ''}`}
-                      />
-                    ) : (
-                      <div className="absolute inset-0 bg-[#EBF3FF] flex flex-col items-center justify-center gap-1.5">
-                        <div className="w-11 h-11 rounded-full bg-white text-[#0066FF] font-bold text-xs flex items-center justify-center">
-                          {isCameraOff || isAudioOnly ? (
-                            <VideoOff className="w-5 h-5" />
-                          ) : (
-                            (myName || 'S').charAt(0).toUpperCase()
-                          )}
-                        </div>
-                        <span className="text-[10px] font-bold text-[#0066FF]">
-                          {isCameraOff ? 'Camera Off' : 'You'}
-                        </span>
-                      </div>
-                    )}
-
-                    <div className="relative z-10 p-2 flex items-center justify-between text-[11px] font-bold text-white bg-gradient-to-b from-black/50 to-transparent">
-                      <span>You</span>
+                {/* Top Floating Overlay Bar (Back + Caller Info + Live Timer + Flip) */}
+                <div className="absolute top-0 left-0 right-0 z-20 bg-gradient-to-b from-black/80 via-black/40 to-transparent px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-8">
+                  <div className="max-w-3xl mx-auto flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
                       <button
                         type="button"
-                        onClick={flipCameraCall}
-                        title="Flip Camera"
-                        className="w-6 h-6 rounded-full bg-white/25 hover:bg-white/40 flex items-center justify-center text-white cursor-pointer"
+                        onClick={endActiveCall}
+                        aria-label="Leave video call"
+                        className="w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-md text-white flex items-center justify-center shrink-0 cursor-pointer transition-colors"
                       >
-                        <RefreshCw className="w-3.5 h-3.5" />
+                        <ArrowLeft className="w-5 h-5" />
                       </button>
+                      <div className="min-w-0">
+                        <div className="font-extrabold text-white text-base leading-tight truncate drop-shadow-sm">
+                          {selectedContact.name}
+                        </div>
+                        <div className="flex items-center gap-2 mt-0.5 text-xs font-semibold">
+                          <span className="font-mono text-blue-200 truncate">
+                            {formatUsername(selectedContact.username)}
+                          </span>
+                          <span className="text-white/40">•</span>
+                          <span
+                            className={`font-mono tabular-nums font-bold shrink-0 ${
+                              callStatus === 'failed' ? 'text-rose-400' : 'text-emerald-400'
+                            }`}
+                          >
+                            {callStatus === 'connected'
+                              ? formatCallDuration(callSeconds)
+                              : callStatus === 'failed'
+                              ? 'Failed'
+                              : 'Ringing...'}
+                          </span>
+                        </div>
+                      </div>
                     </div>
+
+                    <button
+                      type="button"
+                      onClick={flipCameraCall}
+                      title="Flip Camera"
+                      aria-label="Flip Camera"
+                      className="w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-md text-white flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {mediaNotice && (
+                    <div className="max-w-md mx-auto mt-3 flex justify-center">
+                      <div
+                        className={`px-3.5 py-2 rounded-2xl text-xs font-semibold text-center backdrop-blur-md ${
+                          callStatus === 'failed'
+                            ? 'bg-rose-600/90 text-white'
+                            : 'bg-black/60 text-white border border-white/15'
+                        }`}
+                      >
+                        {mediaNotice}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Floating Corner Self-Camera PiP Preview (WhatsApp / IMO Style) */}
+                <div className="absolute right-4 bottom-[172px] sm:bottom-[184px] z-20 w-[106px] h-[152px] sm:w-36 sm:h-48 rounded-2xl bg-slate-900/90 border-2 border-white/75 shadow-2xl overflow-hidden">
+                  {hasLocalVideoStream && !isCameraOff && !isAudioOnly ? (
+                    <video
+                      ref={localVideoRef}
+                      autoPlay
+                      muted
+                      playsInline
+                      className={`w-full h-full object-cover ${
+                        cameraFacingMode === 'user' ? '-scale-x-100' : ''
+                      } ${isLowLight ? 'brightness-125 contrast-105' : ''}`}
+                    />
+                  ) : (
+                    <div className="w-full h-full bg-slate-900 flex flex-col items-center justify-center gap-1.5 px-2 text-center">
+                      <div className="w-10 h-10 rounded-full bg-white/15 text-white font-bold text-sm flex items-center justify-center">
+                        {isCameraOff || isAudioOnly ? (
+                          <VideoOff className="w-5 h-5" />
+                        ) : (
+                          (myName || 'Y').charAt(0).toUpperCase()
+                        )}
+                      </div>
+                      <span className="text-[10px] font-bold text-white/80">
+                        {isCameraOff || isAudioOnly ? 'Camera Off' : 'You'}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="absolute top-1.5 right-1.5 z-10">
+                    <button
+                      type="button"
+                      onClick={flipCameraCall}
+                      title="Switch Camera"
+                      aria-label="Switch Camera"
+                      className="w-6 h-6 rounded-full bg-black/50 hover:bg-black/70 text-white flex items-center justify-center cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                    </button>
                   </div>
                 </div>
 
-                {/* Bottom Controls */}
-                <div className="relative z-10 space-y-2.5">
-                  <div className="grid grid-cols-3 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setIsLowLight(!isLowLight)}
-                      className={`min-h-[44px] rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
-                        isLowLight ? 'bg-amber-400 text-slate-950' : 'bg-white text-slate-700'
-                      }`}
-                    >
-                      <Sun className="w-4 h-4" />
-                      <span>Low Light</span>
-                    </button>
+                {/* Bottom Floating Controls Directly Over Video */}
+                <div className="absolute bottom-0 left-0 right-0 z-20 bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-10 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+                  <div className="max-w-md mx-auto space-y-4">
+                    {/* Compact Translucent Utility Row: Low Light | 2x Loud | Audio Only */}
+                    <div className="flex items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsLowLight(!isLowLight)}
+                        className={`px-3 py-1.5 rounded-full text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 transition-colors cursor-pointer ${
+                          isLowLight
+                            ? 'bg-amber-400 text-slate-950'
+                            : 'bg-white/15 hover:bg-white/25 text-white'
+                        }`}
+                      >
+                        <Sun className="w-3.5 h-3.5" />
+                        <span>Low Light</span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setIsLoudBoost(!isLoudBoost)}
-                      className={`min-h-[44px] rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
-                        isLoudBoost ? 'bg-[#0066FF] text-white' : 'bg-white text-slate-700'
-                      }`}
-                    >
-                      <Sparkles className="w-4 h-4" />
-                      <span>2x Loud</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsLoudBoost(!isLoudBoost)}
+                        className={`px-3 py-1.5 rounded-full text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 transition-colors cursor-pointer ${
+                          isLoudBoost
+                            ? 'bg-[#0066FF] text-white'
+                            : 'bg-white/15 hover:bg-white/25 text-white'
+                        }`}
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>2x Loud</span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setIsAudioOnly(!isAudioOnly)}
-                      className={`min-h-[44px] rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
-                        isAudioOnly ? 'bg-[#0055D4] text-white' : 'bg-white text-slate-700'
-                      }`}
-                    >
-                      <Volume2 className="w-4 h-4" />
-                      <span>Audio Only</span>
-                    </button>
-                  </div>
+                      <button
+                        type="button"
+                        onClick={() => setIsAudioOnly(!isAudioOnly)}
+                        className={`px-3 py-1.5 rounded-full text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 transition-colors cursor-pointer ${
+                          isAudioOnly
+                            ? 'bg-[#0066FF] text-white'
+                            : 'bg-white/15 hover:bg-white/25 text-white'
+                        }`}
+                      >
+                        <Phone className="w-3.5 h-3.5" />
+                        <span>Audio Only</span>
+                      </button>
+                    </div>
 
-                  <div className="p-2.5 rounded-2xl bg-white border border-blue-100 grid grid-cols-4 gap-2">
-                    <button
-                      type="button"
-                      onClick={toggleMuteCall}
-                      className={`min-h-[48px] rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer ${
-                        isMuted ? 'bg-amber-500 text-white' : 'bg-[#F5F9FF] text-slate-800'
-                      }`}
-                    >
-                      {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-                      <span>{isMuted ? 'Muted' : 'Mute'}</span>
-                    </button>
+                    {/* Primary Circular WhatsApp / IMO Action Dock */}
+                    <div className="flex items-center justify-around px-1">
+                      <button
+                        type="button"
+                        onClick={() => setIsSpeakerOn(!isSpeakerOn)}
+                        aria-label={isSpeakerOn ? 'Turn off speaker' : 'Turn on speaker'}
+                        className="flex flex-col items-center gap-1 cursor-pointer"
+                      >
+                        <div
+                          className={`w-13 h-13 rounded-full backdrop-blur-md flex items-center justify-center transition-colors ${
+                            isSpeakerOn
+                              ? 'bg-white text-slate-900'
+                              : 'bg-white/20 hover:bg-white/30 text-white'
+                          }`}
+                        >
+                          {isSpeakerOn ? (
+                            <Volume2 className="w-5 h-5" />
+                          ) : (
+                            <VolumeX className="w-5 h-5" />
+                          )}
+                        </div>
+                        <span className="text-[11px] font-semibold text-white/90">Speaker</span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={toggleCameraCall}
-                      className={`min-h-[48px] rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer ${
-                        isCameraOff ? 'bg-amber-500 text-white' : 'bg-[#F5F9FF] text-slate-800'
-                      }`}
-                    >
-                      {isCameraOff ? <VideoOff className="w-4 h-4" /> : <Video className="w-4 h-4" />}
-                      <span>{isCameraOff ? 'Cam Off' : 'Cam'}</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={toggleCameraCall}
+                        aria-label={isCameraOff ? 'Turn camera on' : 'Turn camera off'}
+                        className="flex flex-col items-center gap-1 cursor-pointer"
+                      >
+                        <div
+                          className={`w-13 h-13 rounded-full backdrop-blur-md flex items-center justify-center transition-colors ${
+                            isCameraOff
+                              ? 'bg-white text-slate-900'
+                              : 'bg-white/20 hover:bg-white/30 text-white'
+                          }`}
+                        >
+                          {isCameraOff ? (
+                            <VideoOff className="w-5 h-5" />
+                          ) : (
+                            <Video className="w-5 h-5" />
+                          )}
+                        </div>
+                        <span className="text-[11px] font-semibold text-white/90">
+                          {isCameraOff ? 'Cam Off' : 'Video'}
+                        </span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => startAudioCall(selectedContact)}
-                      className="min-h-[48px] rounded-xl bg-[#EBF3FF] text-[#0066FF] font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Phone className="w-4 h-4" />
-                      <span>Audio</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={toggleMuteCall}
+                        aria-label={isMuted ? 'Unmute microphone' : 'Mute microphone'}
+                        className="flex flex-col items-center gap-1 cursor-pointer"
+                      >
+                        <div
+                          className={`w-13 h-13 rounded-full backdrop-blur-md flex items-center justify-center transition-colors ${
+                            isMuted
+                              ? 'bg-white text-slate-900'
+                              : 'bg-white/20 hover:bg-white/30 text-white'
+                          }`}
+                        >
+                          {isMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+                        </div>
+                        <span className="text-[11px] font-semibold text-white/90">
+                          {isMuted ? 'Muted' : 'Mute'}
+                        </span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={endActiveCall}
-                      className="min-h-[48px] rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <PhoneOff className="w-4 h-4" />
-                      <span>End</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={endActiveCall}
+                        aria-label="End video call"
+                        className="flex flex-col items-center gap-1 cursor-pointer"
+                      >
+                        <div className="w-14 h-14 rounded-full bg-rose-600 hover:bg-rose-700 text-white flex items-center justify-center shadow-lg shadow-rose-600/40 transition-colors">
+                          <PhoneOff className="w-6 h-6" />
+                        </div>
+                        <span className="text-[11px] font-bold text-rose-200">End</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>

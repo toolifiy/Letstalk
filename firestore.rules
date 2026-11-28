@@ -197,7 +197,7 @@ service cloud.firestore {
     // 1. GLOBAL UNIQUE @USERNAME REGISTRY (/usernames/{username})
     // =====================================================================
     match /usernames/{username} {
-      allow get: if isSignedIn() && isValidUsernameId(username);
+      allow get: if isValidUsernameId(username);
       allow list: if isSignedIn() && existing().uid == request.auth.uid;
 
       allow create: if isVerifiedUser()

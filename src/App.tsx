@@ -154,26 +154,9 @@ const AVATAR_COLORS = [
   'bg-[#0D9488]',
 ];
 
-const MY_USERNAME_STORAGE_KEY = 'letstalk_permanent_username_v1';
-const TAKEN_USERNAMES_REGISTRY_KEY = 'letstalk_taken_usernames_registry_v1';
-const CALL_HISTORY_STORAGE_KEY = 'letstalk_call_history_v1';
-
-// Pre-registered directory users so searching @username shows rich results immediately
-const REGISTERED_DIRECTORY_USERS: DirectoryUser[] = [
-  { username: 'rahul', name: 'Rahul Sharma', avatarColor: 'bg-[#0066FF]' },
-  { username: 'imran', name: 'Imran Khan', avatarColor: 'bg-[#0284C7]' },
-  { username: 'arjun', name: 'Arjun Verma', avatarColor: 'bg-[#2563EB]' },
-  { username: 'zoya', name: 'Zoya Sheikh', avatarColor: 'bg-[#4F46E5]' },
-  { username: 'rohit', name: 'Rohit Yadav', avatarColor: 'bg-[#0D9488]' },
-  { username: 'aman_09', name: 'Aman Choudhary', avatarColor: 'bg-[#0066FF]' },
-  { username: 'kabir_hd', name: 'Kabir Malik', avatarColor: 'bg-[#0284C7]' },
-  { username: 'priya_ind', name: 'Priya Nair', avatarColor: 'bg-[#4F46E5]' },
-  { username: 'admin', name: 'LetsTalk Support', avatarColor: 'bg-[#2563EB]' },
-  { username: 'letstalk', name: 'LetsTalk Official', avatarColor: 'bg-[#0066FF]' },
-  { username: 'king', name: 'King Maker', avatarColor: 'bg-[#0D9488]' },
-];
-
-const DEFAULT_TAKEN_USERNAMES = REGISTERED_DIRECTORY_USERS.map((u) => u.username);
+const MY_USERNAME_STORAGE_KEY = 'letstalk_permanent_username_v2';
+const TAKEN_USERNAMES_REGISTRY_KEY = 'letstalk_taken_usernames_registry_v2';
+const CALL_HISTORY_STORAGE_KEY = 'letstalk_call_history_v2';
 
 function sanitizeUsername(raw: string): string {
   return raw
@@ -190,23 +173,23 @@ function formatUsername(username: string): string {
 
 function formatDisplayNameFromUsername(username: string): string {
   const clean = sanitizeUsername(username);
-  const found = REGISTERED_DIRECTORY_USERS.find((u) => u.username === clean);
-  if (found) return found.name;
-  return clean
-    .split('_')
-    .filter(Boolean)
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(' ') || 'LetsTalk User';
+  return (
+    clean
+      .split('_')
+      .filter(Boolean)
+      .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+      .join(' ') || 'LetsTalk User'
+  );
 }
 
 function loadTakenUsernamesRegistry(): string[] {
   try {
     const raw = localStorage.getItem(TAKEN_USERNAMES_REGISTRY_KEY);
     const parsed: string[] = raw ? JSON.parse(raw) : [];
-    const merged = new Set<string>([...DEFAULT_TAKEN_USERNAMES, ...parsed.map(sanitizeUsername)]);
+    const merged = new Set<string>(parsed.map(sanitizeUsername));
     return Array.from(merged).filter(Boolean);
   } catch {
-    return DEFAULT_TAKEN_USERNAMES;
+    return [];
   }
 }
 
@@ -225,15 +208,9 @@ function getOrIssueInitialUsername(): string {
     if (existing && sanitizeUsername(existing).length >= 3) {
       return sanitizeUsername(existing);
     }
-    const defaultUser = 'sameer_choudhary';
-    localStorage.setItem(MY_USERNAME_STORAGE_KEY, defaultUser);
-    const registry = loadTakenUsernamesRegistry();
-    if (!registry.includes(defaultUser)) {
-      saveTakenUsernamesRegistry([...registry, defaultUser]);
-    }
-    return defaultUser;
+    return '';
   } catch {
-    return 'sameer_choudhary';
+    return '';
   }
 }
 
@@ -322,11 +299,50 @@ function LetsTalkLogo({ size = 'md' }: { size?: 'md' | 'lg' }) {
   const dim = size === 'lg' ? 'w-20 h-20' : 'w-11 h-11';
   return (
     <div className={`${dim} shrink-0 flex items-center justify-center`}>
-      <img
-        src="/letstalk-logo.svg"
-        alt="LetsTalk Logo"
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        viewBox="0 0 512 512"
+        fill="none"
         className="w-full h-full object-contain"
-      />
+        aria-label="LetsTalk Logo"
+      >
+        <defs>
+          <linearGradient
+            id="letstalk_bg_inline"
+            x1="460"
+            y1="40"
+            x2="52"
+            y2="472"
+            gradientUnits="userSpaceOnUse"
+          >
+            <stop offset="0%" stopColor="#05C3FF" />
+            <stop offset="48%" stopColor="#0057FF" />
+            <stop offset="100%" stopColor="#001D8A" />
+          </linearGradient>
+        </defs>
+        <rect x="16" y="16" width="480" height="480" rx="132" fill="url(#letstalk_bg_inline)" />
+        <path
+          d="M142.5 162.5C153.2 157.8 165.4 162.2 171.2 172.4L196.4 216.8C201.5 225.8 199.4 237.2 191.2 243.6L173.8 257.2C171.2 259.2 170.3 262.8 171.8 265.8C184.6 291.2 217.5 324.1 242.9 336.9C245.9 338.4 249.5 337.5 251.5 334.9L265.1 317.5C271.5 309.3 282.9 307.2 291.9 312.3L336.3 337.5C346.5 343.3 350.9 355.5 346.2 366.2L339.8 380.8C329.4 404.6 302.6 417.1 276.8 409.4C225.4 394.1 176.2 356.1 139.6 308.8C103 261.5 82.8 209.1 89.2 183.2C93.8 164.6 112.1 157.1 131.5 161.2L142.5 162.5Z"
+          fill="#FFFFFF"
+        />
+        <rect x="246" y="196" width="118" height="96" rx="26" fill="#FFFFFF" />
+        <path
+          d="M372 224.5L410.5 201.8C417.8 197.5 427 202.8 427 211.3V276.7C427 285.2 417.8 290.5 410.5 286.2L372 263.5V224.5Z"
+          fill="#FFFFFF"
+        />
+        <path
+          d="M308 148C342 148 369 167 379 191"
+          stroke="#FFFFFF"
+          strokeWidth="24"
+          strokeLinecap="round"
+        />
+        <path
+          d="M308 106C364 106 406 138 419 178"
+          stroke="#FFFFFF"
+          strokeWidth="24"
+          strokeLinecap="round"
+        />
+      </svg>
     </div>
   );
 }
@@ -613,7 +629,6 @@ function LetsTalkAppContent() {
 
   useEffect(() => {
     if (!showUsernameModal || cleanDraft.length < 3) return;
-    if (!firebaseUser) return;
 
     let cancelled = false;
     setCloudCheckingUsername(true);
@@ -622,7 +637,8 @@ function LetsTalkAppContent() {
       try {
         const snap = await getDoc(doc(db, 'usernames', cleanDraft));
         if (cancelled) return;
-        const existsOtherOwner = snap.exists() && snap.data()?.uid !== firebaseUser.uid;
+        const existsOtherOwner =
+          snap.exists() && (!firebaseUser || snap.data()?.uid !== firebaseUser.uid);
         setCloudTakenMap((prev) => ({
           ...prev,
           [cleanDraft]: existsOtherOwner,
@@ -635,8 +651,8 @@ function LetsTalkAppContent() {
             return next;
           });
         }
-      } catch (err) {
-        handleFirestoreError(err, OperationType.GET, `usernames/${cleanDraft}`);
+      } catch {
+        // Ignore transient lookup errors
       } finally {
         if (!cancelled) {
           setCloudCheckingUsername(false);
@@ -651,6 +667,7 @@ function LetsTalkAppContent() {
   }, [cleanDraft, showUsernameModal, firebaseUser]);
 
   // 4. Live search lookup in Cloud `/usernames/{cleanAddQuery}` when searching in the Add Contact Interface
+  // ONLY returns real usernames manually created by users in Firebase!
   const cleanAddQuery = sanitizeUsername(addContactSearchQuery);
 
   useEffect(() => {
@@ -659,7 +676,6 @@ function LetsTalkAppContent() {
       setIsSearchingCloudUser(false);
       return;
     }
-    if (!firebaseUser) return;
 
     let cancelled = false;
     setIsSearchingCloudUser(true);
@@ -1652,10 +1668,10 @@ function LetsTalkAppContent() {
           avatarColor: callHistory[0].avatarColor,
         }
       : {
-          id: 'rahul',
-          name: 'Rahul Sharma',
-          username: 'rahul',
-          initial: 'R',
+          id: 'no_contact',
+          name: 'No Contact Selected',
+          username: 'add_contact_first',
+          initial: '?',
           avatarColor: 'bg-[#0066FF]',
         });
 
@@ -1716,9 +1732,9 @@ function LetsTalkAppContent() {
       contact ||
       contacts[0] || {
         id: 'incoming',
-        name: 'Rahul Sharma',
-        username: 'rahul',
-        initial: 'R',
+        name: 'Incoming Caller',
+        username: 'caller',
+        initial: 'C',
         avatarColor: 'bg-[#0066FF]',
       };
     setSelectedContact(target);
@@ -1760,10 +1776,6 @@ function LetsTalkAppContent() {
       setContacts((prev) => [newItem, ...prev.filter((c) => sanitizeUsername(c.username) !== cleanUser)]);
     }
 
-    const updatedRegistry = Array.from(new Set([...takenUsernames, cleanUser]));
-    setTakenUsernames(updatedRegistry);
-    saveTakenUsernamesRegistry(updatedRegistry);
-
     setSelectedContact(newItem);
     setRecentlyAddedUsername(cleanUser);
     setCustomDisplayNameInput('');
@@ -1802,58 +1814,25 @@ function LetsTalkAppContent() {
     );
   });
 
-  // Compute Search Results for the Dedicated "Add Contact by @username" Screen
+  // Compute Search Results for the Dedicated "Add Contact by @username" Screen:
+  // Strictly ONLY real usernames manually created by users in Firebase (no fake pre-made list!)
   const existingContactUsernamesSet = new Set(
     contacts.map((c) => sanitizeUsername(c.username))
   );
 
   const directoryMatches: DirectoryUser[] = (() => {
-    const basePool: DirectoryUser[] = [...REGISTERED_DIRECTORY_USERS];
-    for (const u of takenUsernames) {
-      const clean = sanitizeUsername(u);
-      if (
-        clean &&
-        clean !== myUsername &&
-        !basePool.some((item) => item.username === clean)
-      ) {
-        basePool.push({
-          username: clean,
-          name: formatDisplayNameFromUsername(clean),
-          avatarColor: AVATAR_COLORS[basePool.length % AVATAR_COLORS.length],
-        });
-      }
+    if (!cleanAddQuery || cleanAddQuery.length < 3) {
+      return [];
     }
-
-    if (cloudSearchedUser && !basePool.some((b) => b.username === cloudSearchedUser.username)) {
-      basePool.unshift(cloudSearchedUser);
+    if (cloudSearchedUser && cloudSearchedUser.username !== myUsername) {
+      return [
+        {
+          ...cloudSearchedUser,
+          name: customDisplayNameInput.trim() || cloudSearchedUser.name,
+        },
+      ];
     }
-
-    if (!cleanAddQuery) {
-      return basePool.filter((u) => u.username !== myUsername);
-    }
-
-    const filtered = basePool.filter(
-      (u) =>
-        u.username !== myUsername &&
-        (u.username.includes(cleanAddQuery) ||
-          u.name.toLowerCase().includes(cleanAddQuery))
-    );
-
-    // If the user typed a valid 3+ char @username not yet in the pool, allow adding that exact @username
-    if (
-      cleanAddQuery.length >= 3 &&
-      cleanAddQuery !== myUsername &&
-      !filtered.some((u) => u.username === cleanAddQuery)
-    ) {
-      filtered.unshift({
-        username: cleanAddQuery,
-        name:
-          customDisplayNameInput.trim() || formatDisplayNameFromUsername(cleanAddQuery),
-        avatarColor: 'bg-[#0066FF]',
-      });
-    }
-
-    return filtered;
+    return [];
   })();
 
   // Dynamic network bar styling based on connection state (Green = Excellent, Blue = Medium, Red = Weak)
@@ -2760,7 +2739,7 @@ function LetsTalkAppContent() {
                     type="text"
                     value={addContactSearchQuery}
                     onChange={(e) => setAddContactSearchQuery(sanitizeUsername(e.target.value))}
-                    placeholder="Type username (e.g. rahul, imran, arjun)..."
+                    placeholder="Enter exact @username created by a user..."
                     autoFocus
                     className="flex-1 min-w-0 bg-transparent text-base sm:text-lg font-extrabold font-mono text-[#111827] placeholder:text-slate-400 placeholder:font-sans placeholder:text-sm placeholder:font-semibold focus:outline-none"
                   />
@@ -2775,17 +2754,15 @@ function LetsTalkAppContent() {
                   )}
                 </div>
 
-                {/* Optional Contact Nickname / Display Name field when searching a specific username */}
-                {cleanAddQuery.length >= 3 && (
+                {/* Optional Contact Nickname / Display Name field when a real user is found */}
+                {cloudSearchedUser && (
                   <div className="flex items-center gap-2 pt-1">
                     <User className="w-4 h-4 text-[#0066FF] shrink-0" />
                     <input
                       type="text"
                       value={customDisplayNameInput}
                       onChange={(e) => setCustomDisplayNameInput(e.target.value)}
-                      placeholder={`Optional name for @${cleanAddQuery} (default: ${formatDisplayNameFromUsername(
-                        cleanAddQuery
-                      )})`}
+                      placeholder={`Optional nickname for @${cleanAddQuery} (default: ${cloudSearchedUser.name})`}
                       className="flex-1 min-w-0 text-xs font-semibold text-[#111827] bg-[#F8FAFF] border border-blue-100 rounded-xl px-3 py-2 focus:outline-none focus:border-[#0066FF]"
                     />
                   </div>
@@ -2799,107 +2776,125 @@ function LetsTalkAppContent() {
                 )}
               </div>
 
-              {/* Search Results List with "Add Contact" + Call / Message / Video Call actions */}
+              {/* Search Results List: Only shows real user-created @usernames from Firebase */}
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between px-1">
-                  <span className="text-xs font-extrabold uppercase tracking-wider text-[#64748B]">
-                    {cleanAddQuery
-                      ? `Matching @username Results (${directoryMatches.length})`
-                      : 'Suggested LetsTalk @usernames'}
-                  </span>
-                </div>
-
-                {directoryMatches.map((dirUser) => {
-                  const isAlreadySaved = existingContactUsernamesSet.has(dirUser.username);
-                  const savedContactObj: ContactItem =
-                    contacts.find((c) => sanitizeUsername(c.username) === dirUser.username) || {
-                      id: dirUser.username,
-                      name: dirUser.name,
-                      username: dirUser.username,
-                      initial: dirUser.name.charAt(0).toUpperCase() || 'U',
-                      avatarColor: dirUser.avatarColor,
-                    };
-
-                  return (
-                    <div
-                      key={dirUser.username}
-                      className="bg-white rounded-[22px] p-4 border border-blue-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5"
-                    >
-                      <div className="flex items-center gap-3.5 min-w-0">
-                        <div
-                          className={`w-12 h-12 rounded-full ${dirUser.avatarColor} text-white font-bold text-xl flex items-center justify-center shrink-0`}
-                        >
-                          {dirUser.name.charAt(0).toUpperCase()}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="text-base font-extrabold text-[#111827] truncate">
-                            {isAlreadySaved ? savedContactObj.name : dirUser.name}
-                          </div>
-                          <div className="flex items-center gap-1.5 mt-0.5">
-                            <span className="text-xs font-mono font-bold text-[#0066FF] truncate">
-                              {formatUsername(dirUser.username)}
-                            </span>
-                            {isAlreadySaved && (
-                              <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-[10px] font-bold border border-emerald-200">
-                                In Contacts
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap shrink-0">
-                        {!isAlreadySaved ? (
-                          <button
-                            type="button"
-                            onClick={() => handleAddContactFromSearch(dirUser)}
-                            className="flex-1 sm:flex-initial min-h-[42px] px-4 py-2 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                          >
-                            <UserPlus className="w-4 h-4" />
-                            <span>Add Contact</span>
-                          </button>
-                        ) : (
-                          <>
-                            <span className="min-h-[40px] px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-extrabold flex items-center gap-1">
-                              <Check className="w-3.5 h-3.5" />
-                              <span>Added</span>
-                            </span>
-
-                            <button
-                              type="button"
-                              onClick={() => openChatWithContact(savedContactObj)}
-                              title="Message"
-                              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#F5F9FF] hover:bg-[#EBF3FF] text-[#0066FF] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                            >
-                              <MessageSquare className="w-4 h-4" />
-                              <span>Message</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => startAudioCall(savedContactObj)}
-                              title="Audio Call"
-                              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#E0F2FE] hover:bg-[#BAE6FD] text-[#0284C7] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                            >
-                              <Phone className="w-4 h-4 fill-[#0284C7]" />
-                              <span>Call</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => startVideoCall(savedContactObj)}
-                              title="Video Call"
-                              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#EBF3FF] hover:bg-[#D7E8FF] text-[#0066FF] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                            >
-                              <Video className="w-4 h-4 fill-[#0066FF]" />
-                              <span>Video</span>
-                            </button>
-                          </>
-                        )}
-                      </div>
+                {!cleanAddQuery || cleanAddQuery.length < 3 ? (
+                  <div className="bg-white rounded-[22px] p-8 border border-blue-100 text-center space-y-2">
+                    <div className="w-12 h-12 mx-auto rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
+                      <Search className="w-6 h-6" />
                     </div>
-                  );
-                })}
+                    <div className="text-sm font-extrabold text-[#111827]">
+                      Search Real LetsTalk Users
+                    </div>
+                    <p className="text-xs text-[#526074]">
+                      Type at least 3 characters of a @username created by a LetsTalk user.
+                    </p>
+                  </div>
+                ) : !isSearchingCloudUser && directoryMatches.length === 0 ? (
+                  <div className="bg-white rounded-[22px] p-8 border border-blue-100 text-center space-y-2">
+                    <div className="w-12 h-12 mx-auto rounded-full bg-rose-50 text-rose-600 flex items-center justify-center">
+                      <AlertCircle className="w-6 h-6" />
+                    </div>
+                    <div className="text-sm font-extrabold text-[#111827]">
+                      No user found with @{cleanAddQuery}
+                    </div>
+                    <p className="text-xs text-[#526074]">
+                      Only @usernames manually created by real users on LetsTalk appear here.
+                    </p>
+                  </div>
+                ) : (
+                  directoryMatches.map((dirUser) => {
+                    const isAlreadySaved = existingContactUsernamesSet.has(dirUser.username);
+                    const savedContactObj: ContactItem =
+                      contacts.find((c) => sanitizeUsername(c.username) === dirUser.username) || {
+                        id: dirUser.username,
+                        name: dirUser.name,
+                        username: dirUser.username,
+                        initial: dirUser.name.charAt(0).toUpperCase() || 'U',
+                        avatarColor: dirUser.avatarColor,
+                      };
+
+                    return (
+                      <div
+                        key={dirUser.username}
+                        className="bg-white rounded-[22px] p-4 border border-blue-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5"
+                      >
+                        <div className="flex items-center gap-3.5 min-w-0">
+                          <div
+                            className={`w-12 h-12 rounded-full ${dirUser.avatarColor} text-white font-bold text-xl flex items-center justify-center shrink-0`}
+                          >
+                            {dirUser.name.charAt(0).toUpperCase()}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-base font-extrabold text-[#111827] truncate">
+                              {isAlreadySaved ? savedContactObj.name : dirUser.name}
+                            </div>
+                            <div className="flex items-center gap-1.5 mt-0.5">
+                              <span className="text-xs font-mono font-bold text-[#0066FF] truncate">
+                                {formatUsername(dirUser.username)}
+                              </span>
+                              {isAlreadySaved && (
+                                <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-[10px] font-bold border border-emerald-200">
+                                  In Contacts
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap shrink-0">
+                          {!isAlreadySaved ? (
+                            <button
+                              type="button"
+                              onClick={() => handleAddContactFromSearch(dirUser)}
+                              className="flex-1 sm:flex-initial min-h-[42px] px-4 py-2 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                            >
+                              <UserPlus className="w-4 h-4" />
+                              <span>Add Contact</span>
+                            </button>
+                          ) : (
+                            <>
+                              <span className="min-h-[40px] px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-extrabold flex items-center gap-1">
+                                <Check className="w-3.5 h-3.5" />
+                                <span>Added</span>
+                              </span>
+
+                              <button
+                                type="button"
+                                onClick={() => openChatWithContact(savedContactObj)}
+                                title="Message"
+                                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#F5F9FF] hover:bg-[#EBF3FF] text-[#0066FF] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <MessageSquare className="w-4 h-4" />
+                                <span>Message</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => startAudioCall(savedContactObj)}
+                                title="Audio Call"
+                                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#E0F2FE] hover:bg-[#BAE6FD] text-[#0284C7] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <Phone className="w-4 h-4 fill-[#0284C7]" />
+                                <span>Call</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => startVideoCall(savedContactObj)}
+                                title="Video Call"
+                                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#EBF3FF] hover:bg-[#D7E8FF] text-[#0066FF] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <Video className="w-4 h-4 fill-[#0066FF]" />
+                                <span>Video</span>
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
               </div>
 
               {recentlyAddedUsername && (
@@ -3535,28 +3530,6 @@ function LetsTalkAppContent() {
                     </span>
                   </div>
                 )}
-              </div>
-
-              {/* Quick Test Chips for Already-Taken Usernames */}
-              <div className="rounded-2xl bg-[#F8FAFF] border border-blue-100 p-3 space-y-1.5">
-                <div className="text-[11px] font-bold text-[#526074]">
-                  Tap an already-taken username below to test duplicate protection:
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {takenUsernames
-                    .filter((u) => u !== myUsername)
-                    .slice(0, 6)
-                    .map((taken) => (
-                      <button
-                        key={taken}
-                        type="button"
-                        onClick={() => setUsernameDraft(taken)}
-                        className="px-2.5 py-1 rounded-lg bg-white hover:bg-rose-50 border border-slate-200 text-slate-600 hover:text-rose-600 text-xs font-mono font-semibold cursor-pointer"
-                      >
-                        @{taken}
-                      </button>
-                    ))}
-                </div>
               </div>
 
               <button

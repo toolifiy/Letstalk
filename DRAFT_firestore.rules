@@ -151,10 +151,10 @@ service cloud.firestore {
         && (data.status == 'ringing' || data.status == 'connected' || data.status == 'ended' || data.status == 'declined')
         && data.offerSdp is string
         && data.offerSdp.size() >= 1
-        && data.offerSdp.size() <= 20000
+        && data.offerSdp.size() <= 65536
         && data.answerSdp is string
         && data.answerSdp.size() >= 0
-        && data.answerSdp.size() <= 20000
+        && data.answerSdp.size() <= 65536
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -311,8 +311,8 @@ service cloud.firestore {
         && incoming().answerSdp == ''
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/users/$(incoming().callerUid))
-        && exists(/databases/$(database)/documents/users/$(incoming().calleeUid));
+        && exists(/databases/$(database)/documents/usernames/$(incoming().calleeUsername))
+        && get(/databases/$(database)/documents/usernames/$(incoming().calleeUsername)).data.uid == incoming().calleeUid;
 
       allow update: if isVerifiedUser()
         && isValidId(callId)

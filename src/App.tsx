@@ -134,6 +134,9 @@ const RTC_CONFIG: RTCConfiguration = {
         'stun:stun.l.google.com:19302',
         'stun:stun1.l.google.com:19302',
         'stun:stun2.l.google.com:19302',
+        'stun:stun3.l.google.com:19302',
+        'stun:stun4.l.google.com:19302',
+        'stun:stun.cloudflare.com:3478',
       ],
     },
   ],
@@ -438,10 +441,11 @@ function LetsTalkAppContent() {
   const [cloudTakenMap, setCloudTakenMap] = useState<Record<string, boolean>>({});
   const [isSavingToCloud, setIsSavingToCloud] = useState(false);
 
-  // Claim / Check @username modal state
+  // Claim / Check @username modal state & Logout confirmation modal state
   const [showUsernameModal, setShowUsernameModal] = useState(false);
   const [usernameDraft, setUsernameDraft] = useState('');
   const [usernameSavedSuccess, setUsernameSavedSuccess] = useState(false);
+  const [showLogoutConfirmModal, setShowLogoutConfirmModal] = useState(false);
 
   // Navigation: Home | Profile | Contacts | Chat
   const [activeTab, setActiveTab] = useState<BottomTab>('home');
@@ -515,6 +519,12 @@ function LetsTalkAppContent() {
   const candidatesUnsubRef = useRef<(() => void) | null>(null);
   const micAnalyserTimerRef = useRef<number | null>(null);
   const remoteGainNodeRef = useRef<GainNode | null>(null);
+  const isCallDocReadyRef = useRef<boolean>(false);
+  const outgoingIceQueueRef = useRef<
+    Array<{ candidate: string; sdpMid: string; sdpMLineIndex: number }>
+  >([]);
+  const pendingRemoteCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
+  const handledCallIdsRef = useRef<Set<string>>(new Set());
 
   // 1. Listen to Firebase Auth state & load user's cloud @username profile + contacts
   useEffect(() => {
@@ -532,21 +542,40 @@ function LetsTalkAppContent() {
           const userSnap = await getDoc(doc(db, 'users', user.uid));
           if (userSnap.exists()) {
             const data = userSnap.data();
+            const displayName = (
+              data.displayName ||
+              user.displayName ||
+              (user.email ? user.email.split('@')[0] : 'LetsTalk User')
+            ).slice(0, 60);
+            setMyName(displayName);
+            if (data.createdAt) {
+              setProfileCreatedAt(data.createdAt as Timestamp);
+            }
             if (data.username) {
               const clean = sanitizeUsername(data.username);
               setMyUsername(clean);
               localStorage.setItem(MY_USERNAME_STORAGE_KEY, clean);
-            }
-            if (data.displayName) {
-              setMyName(data.displayName);
-            }
-            if (data.createdAt) {
-              setProfileCreatedAt(data.createdAt as Timestamp);
+              // Ensure /usernames/{clean} also exists in Firestore for incoming call lookup
+              const unameSnap = await getDoc(doc(db, 'usernames', clean));
+              if (!unameSnap.exists()) {
+                await setDoc(doc(db, 'usernames', clean), {
+                  uid: user.uid,
+                  username: clean,
+                  displayName,
+                  createdAt: serverTimestamp(),
+                });
+              }
             }
           } else {
             const emailPrefix = user.email ? sanitizeUsername(user.email.split('@')[0]) : '';
+            const fallbackBase = sanitizeUsername(`user_${user.uid.slice(0, 6).toLowerCase()}`);
+            const storedInitial = sanitizeUsername(getOrIssueInitialUsername());
             const baseCandidate =
-              emailPrefix.length >= 3 ? emailPrefix : sanitizeUsername(getOrIssueInitialUsername());
+              emailPrefix.length >= 3
+                ? emailPrefix
+                : storedInitial.length >= 3
+                ? storedInitial
+                : fallbackBase;
             const claimSnap = await getDoc(doc(db, 'usernames', baseCandidate));
             const chosenUsername =
               !claimSnap.exists() || claimSnap.data()?.uid === user.uid
@@ -861,6 +890,7 @@ function LetsTalkAppContent() {
     } catch {
       // Ignore sign-out errors
     }
+    setShowLogoutConfirmModal(false);
     setFirebaseUser(null);
     setIsGoogleConnected(false);
     setUserEmail('');
@@ -1055,45 +1085,83 @@ function LetsTalkAppContent() {
     setCallSeconds(0);
     setActiveCallId(null);
     setMediaNotice(null);
+    isCallDocReadyRef.current = false;
+    outgoingIceQueueRef.current = [];
+    pendingRemoteCandidatesRef.current = [];
   };
 
   // Attach local & remote MediaStreams to video/audio DOM elements whenever screen or stream changes
   useEffect(() => {
     if (localVideoRef.current && localStreamRef.current) {
       localVideoRef.current.srcObject = localStreamRef.current;
+      localVideoRef.current.play().catch(() => {});
     }
     if (remoteVideoRef.current && remoteStreamRef.current) {
       remoteVideoRef.current.srcObject = remoteStreamRef.current;
+      remoteVideoRef.current.play().catch(() => {});
     }
     if (remoteAudioRef.current && remoteStreamRef.current) {
       remoteAudioRef.current.srcObject = remoteStreamRef.current;
-      remoteAudioRef.current.muted = !isSpeakerOn;
+      const webAudioRunning =
+        Boolean(remoteGainNodeRef.current) &&
+        audioCtxRef.current?.state === 'running';
+      remoteAudioRef.current.muted = !isSpeakerOn || webAudioRunning;
+      remoteAudioRef.current.play().catch(() => {});
     }
-  }, [activeScreen, hasLocalVideoStream, hasRemoteVideoStream, isSpeakerOn]);
+  }, [activeScreen, hasLocalVideoStream, hasRemoteVideoStream, isSpeakerOn, callStatus]);
 
   // Adjust Web Audio 200% Loud Volume Boost dynamically
   useEffect(() => {
     if (remoteGainNodeRef.current && audioCtxRef.current) {
+      const targetGain = !isSpeakerOn ? 0 : isLoudBoost ? 2.2 : 1.0;
       remoteGainNodeRef.current.gain.setTargetAtTime(
-        isLoudBoost ? 2.2 : 1.0,
+        targetGain,
         audioCtxRef.current.currentTime,
         0.05
       );
     }
-  }, [isLoudBoost]);
+  }, [isLoudBoost, isSpeakerOn]);
 
-  // Live Call Timer when call is active
+  // Live Call Timer: Strictly ONLY counts seconds after the other user answers (callStatus === 'connected')
   useEffect(() => {
-    if (activeScreen !== 'audio-call' && activeScreen !== 'video-call') return;
+    if (
+      (activeScreen !== 'audio-call' && activeScreen !== 'video-call') ||
+      callStatus !== 'connected'
+    ) {
+      return;
+    }
     const timer = window.setInterval(() => {
       setCallSeconds((prev) => prev + 1);
     }, 1000);
     return () => window.clearInterval(timer);
   }, [activeScreen, callStatus]);
 
+  // Repeating ringtone for Incoming Call screen & Outgoing Dialing tone while Ringing
+  useEffect(() => {
+    if (activeScreen === 'incoming') {
+      playTapSound(770, 1477);
+      const ringTimer = window.setInterval(() => {
+        playTapSound(770, 1477);
+      }, 1600);
+      return () => window.clearInterval(ringTimer);
+    }
+    if (
+      (activeScreen === 'audio-call' || activeScreen === 'video-call') &&
+      callStatus === 'ringing' &&
+      activeCallId
+    ) {
+      const dialTimer = window.setInterval(() => {
+        playTapSound(440, 480);
+      }, 2400);
+      return () => window.clearInterval(dialTimer);
+    }
+  }, [activeScreen, callStatus, activeCallId]);
+
   // Listen for real-time incoming WebRTC calls addressed to firebaseUser.uid
   useEffect(() => {
     if (!firebaseUser) return;
+    let isInitialSnapshot = true;
+
     const incomingCallsQuery = query(
       collection(db, 'calls'),
       where('calleeUid', '==', firebaseUser.uid)
@@ -1103,45 +1171,78 @@ function LetsTalkAppContent() {
       incomingCallsQuery,
       (snap) => {
         snap.docChanges().forEach((change) => {
+          const callId = change.doc.id;
+          const data = change.doc.data();
+
+          // If caller cancelled/ended the call while it was ringing on receiver's screen
+          if (
+            (change.type === 'modified' || change.type === 'removed') &&
+            (data.status === 'ended' || data.status === 'declined')
+          ) {
+            handledCallIdsRef.current.add(callId);
+            setIncomingCallPayload((prev) => {
+              if (prev && prev.callId === callId) {
+                setActiveScreen('main');
+                return null;
+              }
+              return prev;
+            });
+            return;
+          }
+
           if (change.type === 'added' || change.type === 'modified') {
-            const data = change.doc.data();
             if (
               data.status === 'ringing' &&
               data.offerSdp &&
-              activeCallId !== change.doc.id
+              !handledCallIdsRef.current.has(callId)
             ) {
+              // Only filter stale old calls on the very first snapshot (prevents clock-skew drops on live incoming calls)
+              if (isInitialSnapshot) {
+                const createdMs =
+                  data.createdAt && typeof data.createdAt.toMillis === 'function'
+                    ? data.createdAt.toMillis()
+                    : Date.now();
+                if (Math.abs(Date.now() - createdMs) > 180000) {
+                  handledCallIdsRef.current.add(callId);
+                  return;
+                }
+              }
+
+              handledCallIdsRef.current.add(callId);
               const callerContact: ContactItem = {
-                id: data.callerUsername || change.doc.id,
-                name: data.callerName || formatDisplayNameFromUsername(data.callerUsername || 'user'),
+                id: data.callerUsername || callId,
+                name:
+                  data.callerName ||
+                  formatDisplayNameFromUsername(data.callerUsername || 'user'),
                 username: sanitizeUsername(data.callerUsername || 'user'),
                 initial: (data.callerName || 'U').charAt(0).toUpperCase(),
                 avatarColor: 'bg-[#0066FF]',
               };
               setIncomingCallPayload({
-                callId: change.doc.id,
+                callId,
                 callerUid: data.callerUid,
                 callerUsername: sanitizeUsername(data.callerUsername || 'user'),
                 callerName: callerContact.name,
                 calleeUid: data.calleeUid,
-                calleeUsername: sanitizeUsername(data.calleeUsername || myUsername),
+                calleeUsername: sanitizeUsername(data.calleeUsername || 'user'),
                 callType: data.callType === 'video' ? 'video' : 'audio',
                 offerSdp: data.offerSdp,
               });
               setSelectedContact(callerContact);
               recordCallHistoryEntry(callerContact, 'incoming');
-              playTapSound(770, 1477);
               setActiveScreen('incoming');
             }
           }
         });
+        isInitialSnapshot = false;
       },
       (err) => {
-        handleFirestoreError(err, OperationType.LIST, 'calls');
+        console.error('Incoming call listener error:', err);
       }
     );
 
     return () => unsub();
-  }, [firebaseUser, activeCallId, myUsername]);
+  }, [firebaseUser]);
 
   // Acquire real microphone (and camera for video calls) and start real-time mic waveform analyser
   const acquireMediaStream = async (
@@ -1220,14 +1321,52 @@ function LetsTalkAppContent() {
           });
           localStreamRef.current = audioOnlyStream;
           setHasLocalVideoStream(false);
-          setMediaNotice('Camera unavailable — connected with HD Microphone audio.');
+          setMediaNotice('Camera unavailable — using HD Microphone audio.');
           return audioOnlyStream;
         } catch {
           // Fallback if mic permission denied
         }
       }
-      setMediaNotice('Microphone/Camera permission blocked by browser — call active in preview mode.');
+      setMediaNotice('Please allow Microphone/Camera permission in your browser for live audio/video.');
       return null;
+    }
+  };
+
+  // Write a single ICE candidate to Firestore
+  const writeIceCandidateToFirestore = async (
+    callId: string,
+    callerUid: string,
+    calleeUid: string,
+    senderUid: string,
+    cand: { candidate: string; sdpMid: string; sdpMLineIndex: number }
+  ) => {
+    const candId = `cand_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const candPath = `calls/${callId}/candidates/${candId}`;
+    try {
+      await setDoc(doc(db, 'calls', callId, 'candidates', candId), {
+        callerUid,
+        calleeUid,
+        senderUid,
+        candidate: cand.candidate,
+        sdpMid: cand.sdpMid,
+        sdpMLineIndex: cand.sdpMLineIndex,
+        createdAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, candPath);
+    }
+  };
+
+  // Flush any remote ICE candidates that arrived before pc.setRemoteDescription completed
+  const flushPendingRemoteCandidates = async (pc: RTCPeerConnection) => {
+    const queued = [...pendingRemoteCandidatesRef.current];
+    pendingRemoteCandidatesRef.current = [];
+    for (const candInit of queued) {
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candInit));
+      } catch {
+        // Ignore invalid/duplicate ICE candidate
+      }
     }
   };
 
@@ -1236,7 +1375,8 @@ function LetsTalkAppContent() {
     callId: string,
     callerUid: string,
     calleeUid: string,
-    localStream: MediaStream | null
+    localStream: MediaStream | null,
+    mode: 'audio' | 'video'
   ): RTCPeerConnection => {
     const pc = new RTCPeerConnection(RTC_CONFIG);
     peerConnectionRef.current = pc;
@@ -1244,27 +1384,66 @@ function LetsTalkAppContent() {
     const remoteMedia = new MediaStream();
     remoteStreamRef.current = remoteMedia;
 
-    if (localStream) {
+    if (localStream && localStream.getTracks().length > 0) {
       localStream.getTracks().forEach((track) => {
         pc.addTrack(track, localStream);
       });
+      if (mode === 'video' && localStream.getVideoTracks().length === 0) {
+        try {
+          pc.addTransceiver('video', { direction: 'recvonly' });
+        } catch {
+          // Ignore transceiver error
+        }
+      }
+    } else {
+      // Ensure valid SDP m-lines even if browser mic/camera permission was denied
+      try {
+        pc.addTransceiver('audio', { direction: 'recvonly' });
+        if (mode === 'video') {
+          pc.addTransceiver('video', { direction: 'recvonly' });
+        }
+      } catch {
+        // Ignore transceiver error
+      }
     }
 
+    pc.oniceconnectionstatechange = () => {
+      const state = pc.iceConnectionState;
+      if (state === 'connected' || state === 'completed') {
+        setMediaNotice(null);
+      } else if (state === 'failed') {
+        setMediaNotice(
+          'Direct P2P connection blocked by mobile carrier NAT/firewall. Try switching Wi-Fi or reconnecting.'
+        );
+      }
+    };
+
     pc.ontrack = (event) => {
-      event.streams[0]?.getTracks().forEach((track) => {
-        remoteMedia.addTrack(track);
-      });
+      if (event.streams && event.streams[0]) {
+        event.streams[0].getTracks().forEach((track) => {
+          if (!remoteMedia.getTracks().some((t) => t.id === track.id)) {
+            remoteMedia.addTrack(track);
+          }
+        });
+      } else if (event.track) {
+        if (!remoteMedia.getTracks().some((t) => t.id === event.track.id)) {
+          remoteMedia.addTrack(event.track);
+        }
+      }
       if (remoteMedia.getVideoTracks().length > 0) {
         setHasRemoteVideoStream(true);
       }
       if (remoteVideoRef.current) {
         remoteVideoRef.current.srcObject = remoteMedia;
+        remoteVideoRef.current.play().catch(() => {});
       }
       if (remoteAudioRef.current) {
         remoteAudioRef.current.srcObject = remoteMedia;
+        remoteAudioRef.current.muted = !isSpeakerOn;
+        remoteAudioRef.current.play().catch(() => {});
       }
 
-      // Wire Web Audio API 200% Loud Volume Boost on remote audio stream
+      // Wire Web Audio API 200% Loud Volume Boost on remote audio stream (safely unlocked on mobile)
       try {
         const AudioContextClass =
           window.AudioContext ||
@@ -1274,39 +1453,41 @@ function LetsTalkAppContent() {
             audioCtxRef.current = new AudioContextClass();
           }
           const ctx = audioCtxRef.current;
+          ctx.resume().then(() => {
+            if (remoteAudioRef.current && ctx.state === 'running') {
+              remoteAudioRef.current.muted = true;
+            }
+          }).catch(() => {});
+
           const remoteSource = ctx.createMediaStreamSource(remoteMedia);
           const highpass = ctx.createBiquadFilter();
           highpass.type = 'highpass';
           highpass.frequency.value = 110;
           const gainNode = ctx.createGain();
-          gainNode.gain.value = isLoudBoost ? 2.2 : 1.0;
+          gainNode.gain.value = !isSpeakerOn ? 0 : isLoudBoost ? 2.2 : 1.0;
           remoteGainNodeRef.current = gainNode;
           remoteSource.connect(highpass);
           highpass.connect(gainNode);
           gainNode.connect(ctx.destination);
         }
       } catch {
-        // Ignore audio boost routing error
+        // Keep native <audio> element playing if Web Audio routing fails
       }
     };
 
     if (firebaseUser) {
-      pc.onicecandidate = async (event) => {
-        if (event.candidate && firebaseUser) {
-          const candId = `cand_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-          const candPath = `calls/${callId}/candidates/${candId}`;
-          try {
-            await setDoc(doc(db, 'calls', callId, 'candidates', candId), {
-              callerUid,
-              calleeUid,
-              senderUid: firebaseUser.uid,
-              candidate: event.candidate.candidate,
-              sdpMid: event.candidate.sdpMid || '',
-              sdpMLineIndex: event.candidate.sdpMLineIndex ?? 0,
-              createdAt: serverTimestamp(),
-            });
-          } catch (err) {
-            handleFirestoreError(err, OperationType.CREATE, candPath);
+      const senderUid = firebaseUser.uid;
+      pc.onicecandidate = (event) => {
+        if (event.candidate && event.candidate.candidate) {
+          const candObj = {
+            candidate: event.candidate.candidate,
+            sdpMid: event.candidate.sdpMid || '',
+            sdpMLineIndex: event.candidate.sdpMLineIndex ?? 0,
+          };
+          if (isCallDocReadyRef.current) {
+            void writeIceCandidateToFirestore(callId, callerUid, calleeUid, senderUid, candObj);
+          } else {
+            outgoingIceQueueRef.current.push(candObj);
           }
         }
       };
@@ -1315,130 +1496,184 @@ function LetsTalkAppContent() {
     return pc;
   };
 
-  // Start an outgoing Audio or Video Call (with real WebRTC + Firestore signaling when calling a cloud @username)
+  // Start an outgoing Audio or Video Call (100% real P2P WebRTC signaling via Firestore — NO fake auto-pickup!)
   const initiateWebRTCCall = async (target: ContactItem, mode: 'audio' | 'video') => {
     cleanupCallResources();
     playTapSound(697, 1336);
+    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
     setSelectedContact(target);
     recordCallHistoryEntry(target, mode);
     setCallStatus('ringing');
     setCallSeconds(0);
     setActiveScreen(mode === 'video' ? 'video-call' : 'audio-call');
 
-    const localStream = await acquireMediaStream(mode);
-
-    // If user is authenticated with Google, check if callee @username is registered in Firestore for real P2P WebRTC signaling
-    const targetUsername = sanitizeUsername(target.username);
-    if (firebaseUser && targetUsername.length >= 3) {
-      try {
-        const calleeSnap = await getDoc(doc(db, 'usernames', targetUsername));
-        const calleeUid = calleeSnap.exists() ? (calleeSnap.data()?.uid as string) : null;
-
-        if (calleeUid && calleeUid !== firebaseUser.uid) {
-          const callId = `call_${Date.now()}_${firebaseUser.uid.slice(0, 6)}`;
-          setActiveCallId(callId);
-
-          const pc = createWebRTCPeerConnection(
-            callId,
-            firebaseUser.uid,
-            calleeUid,
-            localStream
-          );
-
-          const offer = await pc.createOffer({
-            offerToReceiveAudio: true,
-            offerToReceiveVideo: mode === 'video',
-          });
-          await pc.setLocalDescription(offer);
-
-          const callPath = `calls/${callId}`;
-          await setDoc(doc(db, 'calls', callId), {
-            callerUid: firebaseUser.uid,
-            callerUsername: sanitizeUsername(myUsername),
-            callerName: (myName || formatDisplayNameFromUsername(myUsername) || 'LetsTalk User').slice(0, 60),
-            calleeUid,
-            calleeUsername: targetUsername,
-            callType: mode,
-            status: 'ringing',
-            offerSdp: offer.sdp || '',
-            answerSdp: '',
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-
-          // Listen for Callee's SDP Answer or call status updates
-          callDocUnsubRef.current = onSnapshot(
-            doc(db, 'calls', callId),
-            async (snap) => {
-              if (!snap.exists()) return;
-              const data = snap.data();
-              if (
-                data.status === 'connected' &&
-                data.answerSdp &&
-                pc.signalingState !== 'stable'
-              ) {
-                try {
-                  await pc.setRemoteDescription(
-                    new RTCSessionDescription({ type: 'answer', sdp: data.answerSdp })
-                  );
-                  setCallStatus('connected');
-                } catch {
-                  // Ignore duplicate remote description
-                }
-              } else if (data.status === 'ended' || data.status === 'declined') {
-                cleanupCallResources();
-                setActiveScreen('main');
-              }
-            },
-            (err) => {
-              handleFirestoreError(err, OperationType.GET, callPath);
-            }
-          );
-
-          // Listen for Callee's ICE candidates
-          const candsQuery = query(
-            collection(db, 'calls', callId, 'candidates'),
-            where('callerUid', '==', firebaseUser.uid)
-          );
-          candidatesUnsubRef.current = onSnapshot(candsQuery, (snap) => {
-            snap.docChanges().forEach((change) => {
-              if (change.type === 'added') {
-                const cData = change.doc.data();
-                if (cData.senderUid !== firebaseUser.uid && cData.candidate) {
-                  pc.addIceCandidate(
-                    new RTCIceCandidate({
-                      candidate: cData.candidate,
-                      sdpMid: cData.sdpMid || null,
-                      sdpMLineIndex: cData.sdpMLineIndex ?? 0,
-                    })
-                  ).catch(() => {});
-                }
-              }
-            });
-          });
-
-          return;
-        }
-      } catch {
-        // Fallback to instant connected mode if offline or demo contact
-      }
+    if (!firebaseUser) {
+      setMediaNotice('Please sign in with Google in the Profile tab first to make live calls.');
+      return;
     }
 
-    // For local contacts or single-device testing, transition from Ringing to Connected after 1.2s
-    window.setTimeout(() => {
-      setCallStatus('connected');
-    }, 1200);
+    const targetUsername = sanitizeUsername(target.username);
+    if (targetUsername.length < 3) {
+      setMediaNotice('Invalid contact @username.');
+      return;
+    }
+
+    try {
+      const calleeSnap = await getDoc(doc(db, 'usernames', targetUsername));
+      const calleeUid = calleeSnap.exists() ? (calleeSnap.data()?.uid as string) : null;
+
+      if (!calleeUid) {
+        setMediaNotice(`@${targetUsername} is not registered on LetsTalk.`);
+        return;
+      }
+
+      if (calleeUid === firebaseUser.uid) {
+        setMediaNotice(
+          `@${targetUsername} belongs to your own Google account! Please sign in with a different Google account on the 2nd device to call.`
+        );
+        return;
+      }
+
+      const localStream = await acquireMediaStream(mode);
+
+      const callId = `call_${Date.now()}_${firebaseUser.uid.slice(0, 6)}`;
+      handledCallIdsRef.current.add(callId);
+      setActiveCallId(callId);
+      isCallDocReadyRef.current = false;
+      outgoingIceQueueRef.current = [];
+      pendingRemoteCandidatesRef.current = [];
+
+      const pc = createWebRTCPeerConnection(
+        callId,
+        firebaseUser.uid,
+        calleeUid,
+        localStream,
+        mode
+      );
+
+      const offer = await pc.createOffer({
+        offerToReceiveAudio: true,
+        offerToReceiveVideo: mode === 'video',
+      });
+      await pc.setLocalDescription(offer);
+
+      const safeCallerUsername =
+        sanitizeUsername(myUsername).length >= 3
+          ? sanitizeUsername(myUsername)
+          : sanitizeUsername(firebaseUser.email?.split('@')[0] || '') ||
+            sanitizeUsername(`user_${firebaseUser.uid.slice(0, 6).toLowerCase()}`);
+
+      await setDoc(doc(db, 'calls', callId), {
+        callerUid: firebaseUser.uid,
+        callerUsername: safeCallerUsername,
+        callerName: (
+          myName ||
+          firebaseUser.displayName ||
+          formatDisplayNameFromUsername(safeCallerUsername) ||
+          'LetsTalk User'
+        ).slice(0, 60),
+        calleeUid,
+        calleeUsername: targetUsername,
+        callType: mode,
+        status: 'ringing',
+        offerSdp: (offer.sdp || '').slice(0, 65536),
+        answerSdp: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      // Now that /calls/{callId} exists in Firestore, flush all queued local ICE candidates
+      isCallDocReadyRef.current = true;
+      const queuedOutgoing = [...outgoingIceQueueRef.current];
+      outgoingIceQueueRef.current = [];
+      for (const cand of queuedOutgoing) {
+        void writeIceCandidateToFirestore(
+          callId,
+          firebaseUser.uid,
+          calleeUid,
+          firebaseUser.uid,
+          cand
+        );
+      }
+
+      // Listen for Callee's SDP Answer or call status updates
+      callDocUnsubRef.current = onSnapshot(
+        doc(db, 'calls', callId),
+        async (snap) => {
+          if (!snap.exists()) return;
+          const data = snap.data();
+          if (
+            data.status === 'connected' &&
+            data.answerSdp &&
+            pc.signalingState !== 'stable'
+          ) {
+            try {
+              await pc.setRemoteDescription(
+                new RTCSessionDescription({ type: 'answer', sdp: data.answerSdp })
+              );
+              await flushPendingRemoteCandidates(pc);
+              setCallSeconds(0);
+              setCallStatus('connected');
+            } catch {
+              // Ignore duplicate remote description
+            }
+          } else if (data.status === 'ended' || data.status === 'declined') {
+            cleanupCallResources();
+            setActiveScreen('main');
+          }
+        },
+        (err) => {
+          console.error('Outgoing call status listener error:', err);
+          setMediaNotice('Call connection interrupted. Please try again.');
+        }
+      );
+
+      // Listen for Callee's ICE candidates
+      const candsQuery = query(
+        collection(db, 'calls', callId, 'candidates'),
+        where('callerUid', '==', firebaseUser.uid)
+      );
+      candidatesUnsubRef.current = onSnapshot(candsQuery, (snap) => {
+        snap.docChanges().forEach((change) => {
+          if (change.type === 'added') {
+            const cData = change.doc.data();
+            if (cData.senderUid !== firebaseUser.uid && cData.candidate) {
+              const candInit: RTCIceCandidateInit = {
+                candidate: cData.candidate,
+                sdpMid: cData.sdpMid || null,
+                sdpMLineIndex: cData.sdpMLineIndex ?? 0,
+              };
+              if (pc.remoteDescription && pc.remoteDescription.type) {
+                pc.addIceCandidate(new RTCIceCandidate(candInit)).catch(() => {});
+              } else {
+                pendingRemoteCandidatesRef.current.push(candInit);
+              }
+            }
+          }
+        });
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to send call signal';
+      console.error('initiateWebRTCCall failed:', err);
+      setMediaNotice(`Call failed: ${msg}`);
+    }
   };
 
-  // Answer an incoming call (handles both real Firestore WebRTC calls and simulated incoming calls)
+  // Answer an incoming call (real Firestore WebRTC SDP Answer + ICE Candidate exchange)
   const answerIncomingCall = async () => {
     playTapSound(770, 1477);
+    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+      audioCtxRef.current.resume().catch(() => {});
+    }
     if (!incomingCallPayload || !firebaseUser) {
-      startAudioCall(selectedContact);
+      setActiveScreen('main');
       return;
     }
 
     const payload = incomingCallPayload;
+    handledCallIdsRef.current.add(payload.callId);
     setIncomingCallPayload(null);
     cleanupCallResources();
     setActiveCallId(payload.callId);
@@ -1446,60 +1681,72 @@ function LetsTalkAppContent() {
     setCallSeconds(0);
     setActiveScreen(payload.callType === 'video' ? 'video-call' : 'audio-call');
 
+    // Listen for call termination by caller immediately (even during mic permission prompt)
+    callDocUnsubRef.current = onSnapshot(doc(db, 'calls', payload.callId), (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data();
+      if (data.status === 'ended' || data.status === 'declined') {
+        cleanupCallResources();
+        setActiveScreen('main');
+      }
+    });
+
     const localStream = await acquireMediaStream(payload.callType);
+    isCallDocReadyRef.current = true;
+    outgoingIceQueueRef.current = [];
+    pendingRemoteCandidatesRef.current = [];
+
     const pc = createWebRTCPeerConnection(
       payload.callId,
       payload.callerUid,
       payload.calleeUid,
-      localStream
+      localStream,
+      payload.callType
     );
+
+    // Attach listener for Caller's ICE candidates immediately
+    const candsQuery = query(
+      collection(db, 'calls', payload.callId, 'candidates'),
+      where('calleeUid', '==', firebaseUser.uid)
+    );
+    candidatesUnsubRef.current = onSnapshot(candsQuery, (snap) => {
+      snap.docChanges().forEach((change) => {
+        if (change.type === 'added') {
+          const cData = change.doc.data();
+          if (cData.senderUid !== firebaseUser.uid && cData.candidate) {
+            const candInit: RTCIceCandidateInit = {
+              candidate: cData.candidate,
+              sdpMid: cData.sdpMid || null,
+              sdpMLineIndex: cData.sdpMLineIndex ?? 0,
+            };
+            if (pc.remoteDescription && pc.remoteDescription.type) {
+              pc.addIceCandidate(new RTCIceCandidate(candInit)).catch(() => {});
+            } else {
+              pendingRemoteCandidatesRef.current.push(candInit);
+            }
+          }
+        }
+      });
+    });
 
     try {
       await pc.setRemoteDescription(
         new RTCSessionDescription({ type: 'offer', sdp: payload.offerSdp })
       );
+      await flushPendingRemoteCandidates(pc);
+
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
 
       await updateDoc(doc(db, 'calls', payload.callId), {
         status: 'connected',
-        answerSdp: answer.sdp || '',
+        answerSdp: (answer.sdp || '').slice(0, 65536),
         updatedAt: serverTimestamp(),
       });
-
-      // Listen for call termination by caller
-      callDocUnsubRef.current = onSnapshot(doc(db, 'calls', payload.callId), (snap) => {
-        if (!snap.exists()) return;
-        const data = snap.data();
-        if (data.status === 'ended' || data.status === 'declined') {
-          cleanupCallResources();
-          setActiveScreen('main');
-        }
-      });
-
-      // Listen for Caller's ICE candidates
-      const candsQuery = query(
-        collection(db, 'calls', payload.callId, 'candidates'),
-        where('calleeUid', '==', firebaseUser.uid)
-      );
-      candidatesUnsubRef.current = onSnapshot(candsQuery, (snap) => {
-        snap.docChanges().forEach((change) => {
-          if (change.type === 'added') {
-            const cData = change.doc.data();
-            if (cData.senderUid !== firebaseUser.uid && cData.candidate) {
-              pc.addIceCandidate(
-                new RTCIceCandidate({
-                  candidate: cData.candidate,
-                  sdpMid: cData.sdpMid || null,
-                  sdpMLineIndex: cData.sdpMLineIndex ?? 0,
-                })
-              ).catch(() => {});
-            }
-          }
-        });
-      });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `calls/${payload.callId}`);
+      const msg = err instanceof Error ? err.message : 'Unable to answer call';
+      console.error('answerIncomingCall failed:', err);
+      setMediaNotice(`Answer failed: ${msg}`);
     }
   };
 
@@ -1508,6 +1755,7 @@ function LetsTalkAppContent() {
     playTapSound();
     if (incomingCallPayload && firebaseUser) {
       const callId = incomingCallPayload.callId;
+      handledCallIdsRef.current.add(callId);
       setIncomingCallPayload(null);
       try {
         await updateDoc(doc(db, 'calls', callId), {
@@ -1526,6 +1774,9 @@ function LetsTalkAppContent() {
   const endActiveCall = async () => {
     playTapSound();
     const callIdToClose = activeCallId;
+    if (callIdToClose) {
+      handledCallIdsRef.current.add(callIdToClose);
+    }
     cleanupCallResources();
     setActiveScreen('main');
     if (callIdToClose && firebaseUser) {
@@ -1890,91 +2141,112 @@ function LetsTalkAppContent() {
 
   return (
     <div className="min-h-screen bg-white text-[#111827] flex flex-col overflow-x-hidden">
-      {/* Main Header: Strictly ONLY visible on the Home screen */}
-      {activeScreen === 'main' && activeTab === 'home' && (
-        <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-blue-100">
-          <div className="max-w-5xl mx-auto px-4 sm:px-6 pt-3.5 pb-3 flex items-center justify-between gap-3">
-            {/* Left: LetsTalk Logo & Subtitle (Home screen only) */}
-            <div className="flex items-center gap-3 text-left shrink-0 min-w-0">
-              <LetsTalkLogo />
-              <div className="min-w-0">
-                <div className="text-[21px] sm:text-[22px] leading-tight font-extrabold tracking-tight truncate">
-                  <span className="text-[#111827]">Lets</span>
-                  <span className="text-[#0066FF]">Talk</span>
-                </div>
-                <div className="text-[11px] font-medium text-[#4B5563] leading-tight mt-0.5 truncate">
-                  Talk Freely, Stay Connected
-                </div>
+      {/* Main Header: Visible across Home, Contacts, Chat, and Profile */}
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-blue-100">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 pt-3.5 pb-3 flex items-center justify-between gap-3">
+          {/* Left: LetsTalk Logo & Subtitle */}
+          <button
+            type="button"
+            onClick={() => {
+              setActiveScreen('main');
+              setActiveTab('home');
+            }}
+            className="flex items-center gap-3 text-left cursor-pointer shrink-0 min-w-0"
+          >
+            <LetsTalkLogo />
+            <div className="min-w-0">
+              <div className="text-[21px] sm:text-[22px] leading-tight font-extrabold tracking-tight truncate">
+                <span className="text-[#111827]">Lets</span>
+                <span className="text-[#0066FF]">Talk</span>
+              </div>
+              <div className="text-[11px] font-medium text-[#4B5563] leading-tight mt-0.5 truncate">
+                Talk Freely, Stay Connected
               </div>
             </div>
+          </button>
 
-            {/* Desktop Navigation Links: Home | Contacts | Chat | Profile */}
-            <nav className="hidden md:flex items-center gap-6 text-sm font-semibold text-slate-600">
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveScreen('main');
-                  setActiveTab('home');
-                }}
-                className="whitespace-nowrap shrink-0 cursor-pointer transition-colors text-[#0066FF]"
-              >
-                Home
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveScreen('main');
-                  setActiveTab('contacts');
-                }}
-                className="whitespace-nowrap shrink-0 cursor-pointer transition-colors hover:text-slate-900"
-              >
-                Contacts
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveChatContact(null);
-                  setActiveScreen('main');
-                  setActiveTab('chat');
-                }}
-                className="whitespace-nowrap shrink-0 cursor-pointer transition-colors hover:text-slate-900"
-              >
-                Chat
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveScreen('main');
-                  setActiveTab('profile');
-                }}
-                className="whitespace-nowrap shrink-0 cursor-pointer transition-colors hover:text-slate-900"
-              >
-                Profile
-              </button>
-            </nav>
-
-            {/* Right: Compact Unclickable Live Network Quality Indicator (replaces Bell & Settings) */}
-            <div
-              aria-label={`Network status: ${networkBarConfig.label}`}
-              className={`rounded-full bg-gradient-to-r ${networkBarConfig.containerClass} border px-2.5 py-1.5 flex items-center gap-1.5 shrink-0 select-none pointer-events-none`}
+          {/* Desktop Navigation Links: Home | Contacts | Chat | Profile */}
+          <nav className="hidden md:flex items-center gap-6 text-sm font-semibold text-slate-600">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveScreen('main');
+                setActiveTab('home');
+              }}
+              className={`whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                activeScreen === 'main' && activeTab === 'home'
+                  ? 'text-[#0066FF]'
+                  : 'hover:text-slate-900'
+              }`}
             >
-              <DynamicSignalBarsIcon quality={networkQuality} />
-              <span className={`text-[11px] font-extrabold ${networkBarConfig.textClass}`}>
-                {networkQuality === 'excellent'
-                  ? 'Fast'
-                  : networkQuality === 'medium'
-                  ? 'Good'
-                  : 'Slow'}
-              </span>
-              <span
-                className={`px-1.5 py-0.5 rounded ${networkBarConfig.badgeClass} text-[10px] font-extrabold leading-none tracking-wide`}
-              >
-                {networkBarConfig.badgeText}
-              </span>
-            </div>
+              Home
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveScreen('main');
+                setActiveTab('contacts');
+              }}
+              className={`whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                activeScreen === 'main' && activeTab === 'contacts'
+                  ? 'text-[#0066FF]'
+                  : 'hover:text-slate-900'
+              }`}
+            >
+              Contacts
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveChatContact(null);
+                setActiveScreen('main');
+                setActiveTab('chat');
+              }}
+              className={`whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                activeScreen === 'main' && activeTab === 'chat'
+                  ? 'text-[#0066FF]'
+                  : 'hover:text-slate-900'
+              }`}
+            >
+              Chat
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveScreen('main');
+                setActiveTab('profile');
+              }}
+              className={`whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                activeScreen === 'main' && activeTab === 'profile'
+                  ? 'text-[#0066FF]'
+                  : 'hover:text-slate-900'
+              }`}
+            >
+              Profile
+            </button>
+          </nav>
+
+          {/* Right: Compact Unclickable Live Network Quality Indicator */}
+          <div
+            aria-label={`Network status: ${networkBarConfig.label}`}
+            className={`rounded-full bg-gradient-to-r ${networkBarConfig.containerClass} border px-2.5 py-1.5 flex items-center gap-1.5 shrink-0 select-none pointer-events-none`}
+          >
+            <DynamicSignalBarsIcon quality={networkQuality} />
+            <span className={`text-[11px] font-extrabold ${networkBarConfig.textClass}`}>
+              {networkQuality === 'excellent'
+                ? 'Fast'
+                : networkQuality === 'medium'
+                ? 'Good'
+                : 'Slow'}
+            </span>
+            <span
+              className={`px-1.5 py-0.5 rounded ${networkBarConfig.badgeClass} text-[10px] font-extrabold leading-none tracking-wide`}
+            >
+              {networkBarConfig.badgeText}
+            </span>
           </div>
-        </header>
-      )}
+        </div>
+      </header>
 
       {/* Main Content Area with Smooth Section-to-Section Transitions */}
       <main className="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 pt-3 pb-36 md:pb-24">
@@ -2251,7 +2523,7 @@ function LetsTalkAppContent() {
 
                         <button
                           type="button"
-                          onClick={handleSignOut}
+                          onClick={() => setShowLogoutConfirmModal(true)}
                           className="min-h-[42px] px-4 py-2 rounded-xl bg-white hover:bg-rose-50 border border-rose-200 text-rose-600 font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                         >
                           <LogOut className="w-4 h-4" />
@@ -3621,6 +3893,64 @@ function LetsTalkAppContent() {
                 )}
               </button>
             </motion.form>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* ======================================================
+          LOG OUT CONFIRMATION POPUP MODAL (Log Out / Cancel)
+         ====================================================== */}
+      <AnimatePresence>
+        {showLogoutConfirmModal && (
+          <motion.div
+            key="logout-confirm-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            onClick={() => setShowLogoutConfirmModal(false)}
+            className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+          >
+            <motion.div
+              key="logout-confirm-card"
+              initial={{ opacity: 0, scale: 0.94, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.94, y: 10 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm bg-white rounded-[26px] border border-blue-100 p-5 shadow-2xl space-y-4 text-center"
+            >
+              <div className="w-12 h-12 mx-auto rounded-full bg-rose-50 border border-rose-100 text-rose-600 flex items-center justify-center">
+                <LogOut className="w-6 h-6" />
+              </div>
+
+              <div className="space-y-1">
+                <h3 className="text-lg font-extrabold text-[#111827]">
+                  Log Out of LetsTalk?
+                </h3>
+                <p className="text-xs font-medium text-[#526074]">
+                  Are you sure you want to log out of your Google account ({formatUsername(myUsername)})?
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowLogoutConfirmModal(false)}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[#F5F9FF] hover:bg-[#EBF3FF] border border-blue-100 text-[#111827] font-bold text-sm transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-sm flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Log Out</span>
+                </button>
+              </div>
+            </motion.div>
           </motion.div>
         )}
       </AnimatePresence>

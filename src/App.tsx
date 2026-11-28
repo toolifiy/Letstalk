@@ -31,8 +31,9 @@ import {
   Phone,
   Video,
   Bell,
-  Copy,
   Check,
+  ChevronRight,
+  FileText,
   Home,
   Users,
   MoreVertical,
@@ -79,7 +80,9 @@ type ActiveScreen =
   | 'incoming'
   | 'audio-call'
   | 'video-call'
-  | 'settings';
+  | 'settings'
+  | 'notifications'
+  | 'privacy-policy';
 type NetworkQuality = 'excellent' | 'medium' | 'weak';
 
 interface ContactItem {
@@ -157,9 +160,50 @@ const AVATAR_COLORS = [
   'bg-[#0D9488]',
 ];
 
+interface AppNotification {
+  id: string;
+  title: string;
+  message: string;
+  time: string;
+  category: 'app' | 'account' | 'call';
+  unread?: boolean;
+}
+
 const MY_USERNAME_STORAGE_KEY = 'letstalk_permanent_username_v2';
 const TAKEN_USERNAMES_REGISTRY_KEY = 'letstalk_taken_usernames_registry_v2';
 const CALL_HISTORY_STORAGE_KEY = 'letstalk_call_history_v2';
+const APP_NOTIFICATIONS_STORAGE_KEY = 'letstalk_app_notifications_v1';
+
+function loadAppNotifications(): AppNotification[] {
+  try {
+    const raw = localStorage.getItem(APP_NOTIFICATIONS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // Ignore storage read error
+  }
+  return [
+    {
+      id: 'welcome_letstalk',
+      title: 'Welcome to LetsTalk',
+      message:
+        'Your encrypted audio & video calling app is ready. Incoming calls will ring directly on your screen.',
+      time: 'App Notice',
+      category: 'app',
+      unread: false,
+    },
+  ];
+}
+
+function saveAppNotifications(items: AppNotification[]) {
+  try {
+    localStorage.setItem(APP_NOTIFICATIONS_STORAGE_KEY, JSON.stringify(items.slice(0, 30)));
+  } catch {
+    // Ignore storage write error
+  }
+}
 
 function sanitizeUsername(raw: string): string {
   return raw
@@ -478,7 +522,9 @@ function LetsTalkAppContent() {
   const [chatInputText, setChatInputText] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [copiedUsername, setCopiedUsername] = useState(false);
+  const [appNotifications, setAppNotifications] = useState<AppNotification[]>(() =>
+    loadAppNotifications()
+  );
   const [searchUsernameQuery, setSearchUsernameQuery] = useState('');
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
 
@@ -857,6 +903,27 @@ function LetsTalkAppContent() {
     });
   };
 
+  const pushAppNotification = (
+    title: string,
+    message: string,
+    category: 'app' | 'account' | 'call' = 'app'
+  ) => {
+    const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const item: AppNotification = {
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      title,
+      message,
+      time,
+      category,
+      unread: true,
+    };
+    setAppNotifications((prev) => {
+      const updated = [item, ...prev].slice(0, 30);
+      saveAppNotifications(updated);
+      return updated;
+    });
+  };
+
   const handleGoogleSignIn = async () => {
     setAuthError(null);
     setIsSigningIn(true);
@@ -867,6 +934,11 @@ function LetsTalkAppContent() {
         if (res.user.email) setUserEmail(res.user.email);
         if (res.user.displayName) setMyName(res.user.displayName);
         setUserPhotoUrl(res.user.photoURL || null);
+        pushAppNotification(
+          'Signed in to LetsTalk',
+          `Connected as ${res.user.displayName || res.user.email || 'Google Account'}.`,
+          'account'
+        );
       }
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code || '';
@@ -903,16 +975,6 @@ function LetsTalkAppContent() {
     } catch {
       // Ignore storage errors
     }
-  };
-
-  const handleCopyUsername = () => {
-    try {
-      navigator.clipboard?.writeText(formatUsername(myUsername));
-    } catch {
-      // Fallback
-    }
-    setCopiedUsername(true);
-    setTimeout(() => setCopiedUsername(false), 1800);
   };
 
   // Live @username availability evaluation
@@ -1001,6 +1063,11 @@ function LetsTalkAppContent() {
         // Ignore storage errors
       }
       setUsernameSavedSuccess(true);
+      pushAppNotification(
+        'Username Updated',
+        `Your permanent LetsTalk handle is now @${cleanDraft}.`,
+        'account'
+      );
       setTimeout(() => {
         setUsernameSavedSuccess(false);
         setShowUsernameModal(false);
@@ -1230,6 +1297,11 @@ function LetsTalkAppContent() {
               });
               setSelectedContact(callerContact);
               recordCallHistoryEntry(callerContact, 'incoming');
+              pushAppNotification(
+                data.callType === 'video' ? 'Incoming Video Call' : 'Incoming Audio Call',
+                `${callerContact.name} (${formatUsername(callerContact.username)}) called you.`,
+                'call'
+              );
               setActiveScreen('incoming');
             }
           }
@@ -2048,6 +2120,11 @@ function LetsTalkAppContent() {
     setSelectedContact(newItem);
     setRecentlyAddedUsername(cleanUser);
     setCustomDisplayNameInput('');
+    pushAppNotification(
+      'New Contact Added',
+      `${finalName} (@${cleanUser}) was added to your contacts.`,
+      'app'
+    );
   };
 
   const handleDeleteContact = async (id: string) => {
@@ -2226,23 +2303,18 @@ function LetsTalkAppContent() {
             </button>
           </nav>
 
-          {/* Right: Compact Unclickable Live Network Quality Indicator */}
+          {/* Right: Clean Unboxed Unclickable Live Network Speed Indicator */}
           <div
             aria-label={`Network status: ${networkBarConfig.label}`}
-            className={`rounded-full bg-gradient-to-r ${networkBarConfig.containerClass} border px-2.5 py-1.5 flex items-center gap-1.5 shrink-0 select-none pointer-events-none`}
+            className="flex items-center gap-1.5 shrink-0 select-none pointer-events-none"
           >
             <DynamicSignalBarsIcon quality={networkQuality} />
-            <span className={`text-[11px] font-extrabold ${networkBarConfig.textClass}`}>
+            <span className={`text-xs font-bold tracking-tight ${networkBarConfig.textClass}`}>
               {networkQuality === 'excellent'
                 ? 'Fast'
                 : networkQuality === 'medium'
                 ? 'Good'
                 : 'Slow'}
-            </span>
-            <span
-              className={`px-1.5 py-0.5 rounded ${networkBarConfig.badgeClass} text-[10px] font-extrabold leading-none tracking-wide`}
-            >
-              {networkBarConfig.badgeText}
             </span>
           </div>
         </div>
@@ -2307,7 +2379,7 @@ function LetsTalkAppContent() {
                 </div>
 
                 {callHistory.length === 0 ? (
-                  <div className="bg-white py-10 px-4 text-center">
+                  <div className="bg-white min-h-[54vh] flex flex-col items-center justify-center px-4 text-center">
                     <div className="w-14 h-14 mx-auto rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
                       <Clock className="w-7 h-7" />
                     </div>
@@ -2457,50 +2529,29 @@ function LetsTalkAppContent() {
                   </>
                 ) : (
                   <>
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3.5 min-w-0">
-                        {userPhotoUrl ? (
-                          <img
-                            src={userPhotoUrl}
-                            alt={myName}
-                            referrerPolicy="no-referrer"
-                            className="w-16 h-16 rounded-full object-cover border-2 border-[#0066FF] shrink-0"
-                          />
-                        ) : (
-                          <div className="w-16 h-16 rounded-full bg-gradient-to-br from-[#3594FF] to-[#0055D4] flex items-center justify-center shrink-0">
-                            <User className="w-8 h-8 text-white fill-white" />
-                          </div>
-                        )}
-                        <div className="min-w-0">
-                          <h3 className="text-[19px] font-extrabold text-[#111827] truncate leading-snug">
-                            {myName || 'LetsTalk User'}
-                          </h3>
-                          <div className="mt-1 flex items-center gap-1.5">
-                            <span className="px-2.5 py-0.5 rounded-lg bg-[#EBF3FF] text-[#0055D4] font-extrabold font-mono text-sm">
-                              {formatUsername(myUsername)}
-                            </span>
-                          </div>
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      {userPhotoUrl ? (
+                        <img
+                          src={userPhotoUrl}
+                          alt={myName}
+                          referrerPolicy="no-referrer"
+                          className="w-16 h-16 rounded-full object-cover border-2 border-[#0066FF] shrink-0"
+                        />
+                      ) : (
+                        <div className="w-16 h-16 rounded-full bg-gradient-to-br from-[#3594FF] to-[#0055D4] flex items-center justify-center shrink-0">
+                          <User className="w-8 h-8 text-white fill-white" />
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <h3 className="text-[19px] font-extrabold text-[#111827] truncate leading-snug">
+                          {myName || 'LetsTalk User'}
+                        </h3>
+                        <div className="mt-1 flex items-center">
+                          <span className="px-2.5 py-0.5 rounded-lg bg-[#EBF3FF] text-[#0055D4] font-extrabold font-mono text-sm truncate max-w-full">
+                            {formatUsername(myUsername)}
+                          </span>
                         </div>
                       </div>
-
-                      <button
-                        type="button"
-                        onClick={handleCopyUsername}
-                        aria-label="Copy Username"
-                        className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#F5F9FF] hover:bg-[#EBF3FF] border border-blue-200 text-[#0066FF] text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
-                      >
-                        {copiedUsername ? (
-                          <>
-                            <Check className="w-4 h-4" />
-                            <span>Copied</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-4 h-4" />
-                            <span>Copy</span>
-                          </>
-                        )}
-                      </button>
                     </div>
 
                     <div className="pt-3 border-t border-blue-50 space-y-3">
@@ -2535,55 +2586,64 @@ function LetsTalkAppContent() {
                 )}
               </section>
 
-              {/* Card 3: Notifications & App Settings inside Profile Section */}
-              <section className="bg-white rounded-[24px] p-4 border border-blue-100 space-y-2.5">
+              {/* Open, Unboxed Notifications & Settings Rows inside Profile Section */}
+              <div className="pt-2 divide-y divide-slate-100">
                 <button
                   type="button"
-                  onClick={() => openIncoming()}
-                  className="w-full px-3.5 py-3 rounded-2xl bg-[#F8FAFF] hover:bg-[#EBF3FF] border border-blue-100 flex items-center justify-between gap-3 transition-colors cursor-pointer"
+                  onClick={() => {
+                    playTapSound();
+                    setAppNotifications((prev) => {
+                      const marked = prev.map((n) => ({ ...n, unread: false }));
+                      saveAppNotifications(marked);
+                      return marked;
+                    });
+                    setActiveScreen('notifications');
+                  }}
+                  className="w-full px-1 py-3.5 hover:bg-slate-50/70 flex items-center justify-between gap-3 transition-colors cursor-pointer"
                 >
-                  <div className="flex items-center gap-3 min-w-0 text-left">
-                    <div className="relative w-10 h-10 rounded-xl bg-white border border-blue-100 text-[#0066FF] flex items-center justify-center shrink-0">
+                  <div className="flex items-center gap-3.5 min-w-0 text-left">
+                    <div className="relative w-9 h-9 text-[#0066FF] flex items-center justify-center shrink-0">
                       <Bell className="w-5 h-5" />
-                      <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-[#0066FF]" />
+                      {appNotifications.some((n) => n.unread) && (
+                        <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#0066FF]" />
+                      )}
                     </div>
                     <div className="min-w-0">
-                      <div className="text-sm font-extrabold text-[#111827] truncate">
-                        Notifications &amp; Incoming Call Alert
+                      <div className="text-[15px] font-bold text-[#111827] truncate">
+                        Notifications
                       </div>
                       <div className="text-xs font-medium text-[#526074] truncate">
-                        Test incoming call ringtone &amp; alert banner
+                        App updates &amp; account alerts
                       </div>
                     </div>
                   </div>
-                  <span className="px-2.5 py-1 rounded-lg bg-[#EBF3FF] text-[#0066FF] text-xs font-bold shrink-0">
-                    Open
-                  </span>
+                  <ChevronRight className="w-5 h-5 text-slate-400 shrink-0" />
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => setActiveScreen('settings')}
-                  className="w-full px-3.5 py-3 rounded-2xl bg-[#F8FAFF] hover:bg-[#EBF3FF] border border-blue-100 flex items-center justify-between gap-3 transition-colors cursor-pointer"
+                  onClick={() => {
+                    playTapSound();
+                    setActiveScreen('settings');
+                  }}
+                  className="w-full px-1 py-3.5 hover:bg-slate-50/70 flex items-center justify-between gap-3 transition-colors cursor-pointer"
                 >
-                  <div className="flex items-center gap-3 min-w-0 text-left">
-                    <div className="w-10 h-10 rounded-xl bg-[#0066FF] text-white flex items-center justify-center shrink-0">
+                  <div className="flex items-center gap-3.5 min-w-0 text-left">
+                    <div className="w-9 h-9 text-[#0066FF] flex items-center justify-center shrink-0">
                       <Settings className="w-5 h-5" />
                     </div>
                     <div className="min-w-0">
-                      <div className="text-sm font-extrabold text-[#111827] truncate">
+                      <div className="text-[15px] font-bold text-[#111827] truncate">
                         Settings
                       </div>
                       <div className="text-xs font-medium text-[#526074] truncate">
-                        Audio boost, call quality, privacy &amp; preferences
+                        Audio boost, call quality &amp; privacy policy
                       </div>
                     </div>
                   </div>
-                  <span className="px-2.5 py-1 rounded-lg bg-[#EBF3FF] text-[#0066FF] text-xs font-bold shrink-0">
-                    Manage
-                  </span>
+                  <ChevronRight className="w-5 h-5 text-slate-400 shrink-0" />
                 </button>
-              </section>
+              </div>
             </motion.div>
           )}
 
@@ -2625,10 +2685,10 @@ function LetsTalkAppContent() {
                   <button
                     type="button"
                     onClick={openAddContactSearchScreen}
-                    className="mt-5 min-h-[48px] px-6 py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white font-bold text-sm inline-flex items-center gap-2 cursor-pointer"
+                    className="mt-4 min-h-[40px] px-4 py-2 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white font-bold text-xs sm:text-sm inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <Search className="w-4 h-4" />
-                    <span>Search @username &amp; Add Contact</span>
+                    <UserPlus className="w-4 h-4" />
+                    <span>Add Contact</span>
                   </button>
                 </div>
               ) : (
@@ -2757,16 +2817,8 @@ function LetsTalkAppContent() {
                     No contacts for chat yet
                   </h3>
                   <p className="mt-1 text-sm text-[#526074]">
-                    Add a friend by their @username first, then tap their name here to open chat.
+                    Add a friend in Contacts first, then they will appear here for messaging.
                   </p>
-                  <button
-                    type="button"
-                    onClick={openAddContactSearchScreen}
-                    className="mt-5 min-h-[48px] px-6 py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white font-bold text-sm inline-flex items-center gap-2 cursor-pointer"
-                  >
-                    <Search className="w-4 h-4" />
-                    <span>Search @username &amp; Add Contact</span>
-                  </button>
                 </div>
               ) : (
                 <div className="space-y-2.5">
@@ -3320,6 +3372,28 @@ function LetsTalkAppContent() {
                   </div>
                   <span className="text-xs font-bold text-emerald-600">Synced</span>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    playTapSound();
+                    setActiveScreen('privacy-policy');
+                  }}
+                  className="w-full p-4 hover:bg-[#F8FAFF] flex items-center justify-between gap-4 text-left transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-3.5">
+                    <div className="w-10 h-10 rounded-xl bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center shrink-0">
+                      <FileText className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <div className="font-bold text-sm text-[#111827]">Privacy Policy</div>
+                      <div className="text-xs text-slate-500">
+                        How LetsTalk protects your account, calls &amp; data
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-5 h-5 text-slate-400 shrink-0" />
+                </button>
               </div>
 
               <button
@@ -3333,6 +3407,182 @@ function LetsTalkAppContent() {
                 <User className="w-4 h-4" />
                 <span>Open Profile (@username &amp; Google Login)</span>
               </button>
+            </motion.div>
+          )}
+
+          {/* ======================================================
+              PRIVACY POLICY SCREEN (OPENED FROM SETTINGS)
+             ====================================================== */}
+          {activeScreen === 'privacy-policy' && (
+            <motion.div
+              key="screen-privacy-policy"
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              className="max-w-xl mx-auto space-y-5 pb-6"
+            >
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setActiveScreen('settings')}
+                  className="min-w-[44px] min-h-[44px] rounded-xl bg-white border border-blue-100 hover:bg-blue-50 flex items-center justify-center text-[#0066FF] cursor-pointer"
+                >
+                  <ArrowLeft className="w-5 h-5" />
+                </button>
+                <div>
+                  <h2 className="text-xl font-extrabold text-[#111827]">Privacy Policy</h2>
+                  <p className="text-xs font-medium text-[#526074]">LetsTalk • Updated 2026</p>
+                </div>
+              </div>
+
+              <div className="space-y-4 text-sm text-[#334155] leading-relaxed px-1">
+                <div className="space-y-1.5">
+                  <h3 className="text-[15px] font-extrabold text-[#111827] flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-[#0066FF]" />
+                    <span>1. Account &amp; @username Identity</span>
+                  </h3>
+                  <p className="text-xs sm:text-sm text-[#475569]">
+                    When you sign in with Google, LetsTalk receives your basic profile name, email
+                    address, and profile photo strictly to create your account and lock your unique
+                    @username. We never sell or share your email address with third parties.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                  <h3 className="text-[15px] font-extrabold text-[#111827] flex items-center gap-2">
+                    <Lock className="w-4 h-4 text-[#0066FF]" />
+                    <span>2. Encrypted Peer-to-Peer Calls</span>
+                  </h3>
+                  <p className="text-xs sm:text-sm text-[#475569]">
+                    Audio and video calls on LetsTalk connect directly peer-to-peer using WebRTC
+                    DTLS/SRTP encryption. Call media streams are never recorded, stored, or
+                    monitored on our servers.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                  <h3 className="text-[15px] font-extrabold text-[#111827] flex items-center gap-2">
+                    <Mic className="w-4 h-4 text-[#0066FF]" />
+                    <span>3. Microphone &amp; Camera Permissions</span>
+                  </h3>
+                  <p className="text-xs sm:text-sm text-[#475569]">
+                    Your microphone and camera are accessed only while you are actively placing or
+                    answering an audio or video call. Hardware streams are stopped immediately as
+                    soon as the call ends.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                  <h3 className="text-[15px] font-extrabold text-[#111827] flex items-center gap-2">
+                    <Users className="w-4 h-4 text-[#0066FF]" />
+                    <span>4. Private Contacts &amp; Call History</span>
+                  </h3>
+                  <p className="text-xs sm:text-sm text-[#475569]">
+                    Your saved contacts are protected by strict per-user access rules and can only
+                    be read or modified by your authenticated account. Local call history and
+                    notifications can be cleared by you at any time.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                  <h3 className="text-[15px] font-extrabold text-[#111827] flex items-center gap-2">
+                    <LogOut className="w-4 h-4 text-[#0066FF]" />
+                    <span>5. Your Control</span>
+                  </h3>
+                  <p className="text-xs sm:text-sm text-[#475569]">
+                    You can update your @username, remove contacts, clear history, or log out of
+                    your Google account anytime from the Profile tab.
+                  </p>
+                </div>
+              </div>
+            </motion.div>
+          )}
+
+          {/* ======================================================
+              NOTIFICATIONS SCREEN (REAL APP & ACCOUNT NOTIFICATIONS ONLY)
+             ====================================================== */}
+          {activeScreen === 'notifications' && (
+            <motion.div
+              key="screen-notifications"
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              className="max-w-xl mx-auto space-y-4"
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveScreen('main');
+                      setActiveTab('profile');
+                    }}
+                    className="min-w-[44px] min-h-[44px] rounded-xl bg-white border border-blue-100 hover:bg-blue-50 flex items-center justify-center text-[#0066FF] cursor-pointer"
+                  >
+                    <ArrowLeft className="w-5 h-5" />
+                  </button>
+                  <h2 className="text-xl font-extrabold text-[#111827]">Notifications</h2>
+                </div>
+
+                {appNotifications.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAppNotifications([]);
+                      saveAppNotifications([]);
+                    }}
+                    className="text-xs font-bold text-[#64748B] hover:text-rose-600 cursor-pointer"
+                  >
+                    Clear all
+                  </button>
+                )}
+              </div>
+
+              {appNotifications.length === 0 ? (
+                <div className="min-h-[50vh] flex flex-col items-center justify-center px-4 text-center">
+                  <div className="w-14 h-14 mx-auto rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
+                    <Bell className="w-7 h-7" />
+                  </div>
+                  <h3 className="mt-3.5 text-base font-extrabold text-[#111827]">
+                    No notifications yet
+                  </h3>
+                  <p className="mt-1 text-xs font-medium text-[#526074] max-w-xs">
+                    Updates from LetsTalk and your account activity will appear here. Incoming calls
+                    ring directly on your screen.
+                  </p>
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100">
+                  {appNotifications.map((item) => (
+                    <div key={item.id} className="py-3.5 px-1 flex items-start gap-3">
+                      <div className="w-9 h-9 rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center shrink-0 mt-0.5">
+                        {item.category === 'call' ? (
+                          <PhoneIncoming className="w-4 h-4" />
+                        ) : item.category === 'account' ? (
+                          <ShieldCheck className="w-4 h-4" />
+                        ) : (
+                          <Bell className="w-4 h-4" />
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="text-sm font-bold text-[#111827] truncate">
+                            {item.title}
+                          </div>
+                          <span className="text-[11px] font-semibold text-[#64748B] shrink-0">
+                            {item.time}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-xs font-medium text-[#526074] leading-relaxed">
+                          {item.message}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </motion.div>
           )}
 

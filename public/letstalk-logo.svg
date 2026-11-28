@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="letstalk_bg" x1="460" y1="40" x2="52" y2="472" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#05C3FF" />
+      <stop offset="48%" stop-color="#0057FF" />
+      <stop offset="100%" stop-color="#001D8A" />
+    </linearGradient>
+    <filter id="soft_shadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#001054" flood-opacity="0.22" />
+    </filter>
+  </defs>
+
+  <!-- Rounded Squircle Blue Gradient Base -->
+  <rect x="16" y="16" width="480" height="480" rx="132" fill="url(#letstalk_bg)" />
+
+  <g filter="url(#soft_shadow)">
+    <!-- White Telephone Handset (Left/Bottom Curve) -->
+    <path
+      d="M142.5 162.5C153.2 157.8 165.4 162.2 171.2 172.4L196.4 216.8C201.5 225.8 199.4 237.2 191.2 243.6L173.8 257.2C171.2 259.2 170.3 262.8 171.8 265.8C184.6 291.2 217.5 324.1 242.9 336.9C245.9 338.4 249.5 337.5 251.5 334.9L265.1 317.5C271.5 309.3 282.9 307.2 291.9 312.3L336.3 337.5C346.5 343.3 350.9 355.5 346.2 366.2L339.8 380.8C329.4 404.6 302.6 417.1 276.8 409.4C225.4 394.1 176.2 356.1 139.6 308.8C103 261.5 82.8 209.1 89.2 183.2C93.8 164.6 112.1 157.1 131.5 161.2L142.5 162.5Z"
+      fill="#FFFFFF"
+    />
+
+    <!-- White Video Camera Body -->
+    <rect x="246" y="196" width="118" height="96" rx="26" fill="#FFFFFF" />
+
+    <!-- White Video Camera Lens Cone -->
+    <path
+      d="M372 224.5L410.5 201.8C417.8 197.5 427 202.8 427 211.3V276.7C427 285.2 417.8 290.5 410.5 286.2L372 263.5V224.5Z"
+      fill="#FFFFFF"
+    />
+
+    <!-- Inner Signal Arc -->
+    <path
+      d="M308 148C342 148 369 167 379 191"
+      stroke="#FFFFFF"
+      stroke-width="24"
+      stroke-linecap="round"
+    />
+
+    <!-- Outer Signal Arc -->
+    <path
+      d="M308 106C364 106 406 138 419 178"
+      stroke="#FFFFFF"
+      stroke-width="24"
+      stroke-linecap="round"
+    />
+  </g>
+</svg>

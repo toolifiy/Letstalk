@@ -1,0 +1,6 @@
+{
+  "name": "GharTalk HD — Zero-Cost Family Calling",
+  "description": "Ultra-clear P2P audio and video calling web app engineered for Gulf/Europe to India family calls with 1-tap photo speed dial and studio voice tuning.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

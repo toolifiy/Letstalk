@@ -709,41 +709,53 @@ function LetsTalkAppContent() {
     };
   }, [cleanAddQuery, activeScreen, firebaseUser]);
 
-  // Monitor real browser network connection quality + allow click-to-cycle preview
+  // Monitor real browser network connection quality automatically (unclickable live indicator)
   useEffect(() => {
+    const conn = (
+      navigator as unknown as {
+        connection?: {
+          effectiveType?: string;
+          rtt?: number;
+          downlink?: number;
+          addEventListener?: (type: string, listener: () => void) => void;
+          removeEventListener?: (type: string, listener: () => void) => void;
+        };
+      }
+    ).connection;
+
     const updateFromNavigator = () => {
       if (!navigator.onLine) {
         setNetworkQuality('weak');
         return;
       }
-      const conn = (
-        navigator as unknown as {
-          connection?: {
-            effectiveType?: string;
-            rtt?: number;
-          };
-        }
-      ).connection;
 
       if (conn) {
         const eff = conn.effectiveType || '4g';
-        const rtt = conn.rtt ?? 40;
-        if (eff === 'slow-2g' || eff === '2g' || rtt > 350) {
+        const rtt = conn.rtt ?? 50;
+        const downlink = conn.downlink ?? 10;
+        if (eff === 'slow-2g' || eff === '2g' || (rtt > 350 && downlink < 1)) {
           setNetworkQuality('weak');
-        } else if (eff === '3g' || rtt > 150) {
+        } else if (eff === '3g' || rtt > 160 || downlink < 2.5) {
           setNetworkQuality('medium');
         } else {
           setNetworkQuality('excellent');
         }
+      } else {
+        setNetworkQuality('excellent');
       }
     };
 
     updateFromNavigator();
     window.addEventListener('online', updateFromNavigator);
     window.addEventListener('offline', updateFromNavigator);
+    conn?.addEventListener?.('change', updateFromNavigator);
+    const intervalId = window.setInterval(updateFromNavigator, 4000);
+
     return () => {
       window.removeEventListener('online', updateFromNavigator);
       window.removeEventListener('offline', updateFromNavigator);
+      conn?.removeEventListener?.('change', updateFromNavigator);
+      window.clearInterval(intervalId);
     };
   }, []);
 
@@ -859,12 +871,6 @@ function LetsTalkAppContent() {
     }
     setCopiedUsername(true);
     setTimeout(() => setCopiedUsername(false), 1800);
-  };
-
-  const cycleNetworkQuality = () => {
-    setNetworkQuality((prev) =>
-      prev === 'excellent' ? 'medium' : prev === 'medium' ? 'weak' : 'excellent'
-    );
   };
 
   // Live @username availability evaluation
@@ -1872,119 +1878,91 @@ function LetsTalkAppContent() {
 
   return (
     <div className="min-h-screen bg-white text-[#111827] flex flex-col overflow-x-hidden">
-      {/* Main Header */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-blue-100">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 pt-3.5 pb-3 flex items-center justify-between gap-4">
-          {/* Left: LetsTalk Logo & Subtitle */}
-          <button
-            type="button"
-            onClick={() => {
-              setActiveScreen('main');
-              setActiveTab('home');
-            }}
-            className="flex items-center gap-3 text-left cursor-pointer shrink-0 min-w-0"
-          >
-            <LetsTalkLogo />
-            <div className="min-w-0">
-              <div className="text-[21px] sm:text-[22px] leading-tight font-extrabold tracking-tight truncate">
-                <span className="text-[#111827]">Lets</span>
-                <span className="text-[#0066FF]">Talk</span>
-              </div>
-              <div className="text-[11px] font-medium text-[#4B5563] leading-tight mt-0.5 truncate">
-                Talk Freely, Stay Connected
+      {/* Main Header: Strictly ONLY visible on the Home screen */}
+      {activeScreen === 'main' && activeTab === 'home' && (
+        <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-blue-100">
+          <div className="max-w-5xl mx-auto px-4 sm:px-6 pt-3.5 pb-3 flex items-center justify-between gap-3">
+            {/* Left: LetsTalk Logo & Subtitle (Home screen only) */}
+            <div className="flex items-center gap-3 text-left shrink-0 min-w-0">
+              <LetsTalkLogo />
+              <div className="min-w-0">
+                <div className="text-[21px] sm:text-[22px] leading-tight font-extrabold tracking-tight truncate">
+                  <span className="text-[#111827]">Lets</span>
+                  <span className="text-[#0066FF]">Talk</span>
+                </div>
+                <div className="text-[11px] font-medium text-[#4B5563] leading-tight mt-0.5 truncate">
+                  Talk Freely, Stay Connected
+                </div>
               </div>
             </div>
-          </button>
 
-          {/* Desktop Navigation Links: Home | Contacts | Chat | Profile */}
-          <nav className="hidden md:flex items-center gap-6 text-sm font-semibold text-slate-600">
-            <button
-              type="button"
-              onClick={() => {
-                setActiveScreen('main');
-                setActiveTab('home');
-              }}
-              className={`whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                activeScreen === 'main' && activeTab === 'home'
-                  ? 'text-[#0066FF]'
-                  : 'hover:text-slate-900'
-              }`}
-            >
-              Home
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveScreen('main');
-                setActiveTab('contacts');
-              }}
-              className={`whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                activeScreen === 'main' && activeTab === 'contacts'
-                  ? 'text-[#0066FF]'
-                  : 'hover:text-slate-900'
-              }`}
-            >
-              Contacts
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveScreen('main');
-                setActiveTab('chat');
-              }}
-              className={`whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                activeScreen === 'main' && activeTab === 'chat'
-                  ? 'text-[#0066FF]'
-                  : 'hover:text-slate-900'
-              }`}
-            >
-              Chat
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setActiveScreen('main');
-                setActiveTab('profile');
-              }}
-              className={`whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                activeScreen === 'main' && activeTab === 'profile'
-                  ? 'text-[#0066FF]'
-                  : 'hover:text-slate-900'
-              }`}
-            >
-              Profile
-            </button>
-          </nav>
+            {/* Desktop Navigation Links: Home | Contacts | Chat | Profile */}
+            <nav className="hidden md:flex items-center gap-6 text-sm font-semibold text-slate-600">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveScreen('main');
+                  setActiveTab('home');
+                }}
+                className="whitespace-nowrap shrink-0 cursor-pointer transition-colors text-[#0066FF]"
+              >
+                Home
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveScreen('main');
+                  setActiveTab('contacts');
+                }}
+                className="whitespace-nowrap shrink-0 cursor-pointer transition-colors hover:text-slate-900"
+              >
+                Contacts
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveChatContact(null);
+                  setActiveScreen('main');
+                  setActiveTab('chat');
+                }}
+                className="whitespace-nowrap shrink-0 cursor-pointer transition-colors hover:text-slate-900"
+              >
+                Chat
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveScreen('main');
+                  setActiveTab('profile');
+                }}
+                className="whitespace-nowrap shrink-0 cursor-pointer transition-colors hover:text-slate-900"
+              >
+                Profile
+              </button>
+            </nav>
 
-          {/* Right: Bell & Settings Button */}
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => openIncoming()}
-              aria-label="Notifications"
-              className="relative min-w-[42px] min-h-[42px] flex items-center justify-center rounded-full hover:bg-blue-50 transition-colors cursor-pointer"
+            {/* Right: Compact Unclickable Live Network Quality Indicator (replaces Bell & Settings) */}
+            <div
+              aria-label={`Network status: ${networkBarConfig.label}`}
+              className={`rounded-full bg-gradient-to-r ${networkBarConfig.containerClass} border px-2.5 py-1.5 flex items-center gap-1.5 shrink-0 select-none pointer-events-none`}
             >
-              <Bell className="w-6 h-6 text-[#111827]" strokeWidth={2} />
-              <span className="absolute top-2.5 right-2.5 w-2.5 h-2.5 rounded-full bg-[#0066FF] ring-2 ring-white" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                setActiveScreen((prev) => (prev === 'settings' ? 'main' : 'settings'))
-              }
-              aria-label="Settings"
-              className={`w-10 h-10 rounded-full flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
-                activeScreen === 'settings'
-                  ? 'bg-[#0055D4] text-white'
-                  : 'bg-[#0066FF] hover:bg-[#0055D4] text-white'
-              }`}
-            >
-              <Settings className="w-5 h-5" strokeWidth={2.2} />
-            </button>
+              <DynamicSignalBarsIcon quality={networkQuality} />
+              <span className={`text-[11px] font-extrabold ${networkBarConfig.textClass}`}>
+                {networkQuality === 'excellent'
+                  ? 'Fast'
+                  : networkQuality === 'medium'
+                  ? 'Good'
+                  : 'Slow'}
+              </span>
+              <span
+                className={`px-1.5 py-0.5 rounded ${networkBarConfig.badgeClass} text-[10px] font-extrabold leading-none tracking-wide`}
+              >
+                {networkBarConfig.badgeText}
+              </span>
+            </div>
           </div>
-        </div>
-      </header>
+        </header>
+      )}
 
       {/* Main Content Area with Smooth Section-to-Section Transitions */}
       <main className="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 pt-3 pb-36 md:pb-24">
@@ -2001,38 +1979,6 @@ function LetsTalkAppContent() {
               transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
               className="space-y-4"
             >
-              {/* Dynamic Connection Quality Bar */}
-              <button
-                type="button"
-                onClick={cycleNetworkQuality}
-                title="Tap to preview Excellent (Green), Medium (Blue), or Weak (Red) network states"
-                className={`w-full rounded-full bg-gradient-to-r ${networkBarConfig.containerClass} border px-3.5 sm:px-5 py-2.5 flex items-center justify-between gap-2 transition-colors cursor-pointer`}
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  <DynamicSignalBarsIcon quality={networkQuality} />
-                  <span className={`text-xs sm:text-sm font-bold ${networkBarConfig.textClass} truncate`}>
-                    {networkBarConfig.label}
-                  </span>
-                </div>
-
-                <div className={`h-4 w-px ${networkBarConfig.dividerClass} shrink-0`} />
-
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <ShieldCheck className={`w-4 h-4 ${networkBarConfig.shieldClass} shrink-0`} />
-                  <span className="text-xs sm:text-sm font-semibold text-[#334155] truncate">
-                    Secure Call
-                  </span>
-                </div>
-
-                <div className={`h-4 w-px ${networkBarConfig.dividerClass} shrink-0`} />
-
-                <div
-                  className={`px-2 py-0.5 rounded-md ${networkBarConfig.badgeClass} text-[11px] font-extrabold tracking-wide shrink-0`}
-                >
-                  {networkBarConfig.badgeText}
-                </div>
-              </button>
-
               {/* Call History Search Bar */}
               <div className="w-full rounded-2xl bg-[#F8FAFF] border border-blue-100 focus-within:border-[#0066FF] focus-within:bg-white px-3.5 sm:px-4 py-2.5 flex items-center justify-between gap-2.5 transition-colors">
                 <Search className="w-4 h-4 text-[#0066FF] shrink-0" />
@@ -2055,7 +2001,7 @@ function LetsTalkAppContent() {
                 )}
               </div>
 
-              {/* Call History Section on Home Screen */}
+              {/* Call History Section on Home Screen (No outer curved border box) */}
               <div className="space-y-3 pt-1">
                 <div className="flex items-center justify-between px-0.5">
                   <h2 className="text-[19px] sm:text-[20px] font-extrabold text-[#111827] flex items-center gap-2">
@@ -2077,7 +2023,7 @@ function LetsTalkAppContent() {
                 </div>
 
                 {callHistory.length === 0 ? (
-                  <div className="bg-white rounded-[22px] p-8 border border-blue-100 text-center">
+                  <div className="bg-white py-10 px-4 text-center">
                     <div className="w-14 h-14 mx-auto rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
                       <Clock className="w-7 h-7" />
                     </div>
@@ -2089,7 +2035,7 @@ function LetsTalkAppContent() {
                     </p>
                   </div>
                 ) : filteredCallHistory.length === 0 ? (
-                  <div className="bg-white rounded-[20px] p-5 border border-blue-100 text-center text-xs font-semibold text-[#526074]">
+                  <div className="bg-white py-6 px-4 text-center text-xs font-semibold text-[#526074]">
                     No call history matching &ldquo;{homeHistorySearchQuery}&rdquo;
                   </div>
                 ) : (
@@ -2105,7 +2051,7 @@ function LetsTalkAppContent() {
                       return (
                         <div
                           key={item.id}
-                          className="bg-white rounded-[20px] px-3.5 py-3 border border-blue-100 flex items-center justify-between gap-3"
+                          className="bg-white px-2 py-2.5 flex items-center justify-between gap-3"
                         >
                           <div className="flex items-center gap-3.5 min-w-0">
                             <div
@@ -2330,6 +2276,56 @@ function LetsTalkAppContent() {
                   )}
                 </div>
               </section>
+
+              {/* Card 3: Notifications & App Settings inside Profile Section */}
+              <section className="bg-white rounded-[24px] p-4 border border-blue-100 space-y-2.5">
+                <button
+                  type="button"
+                  onClick={() => openIncoming()}
+                  className="w-full px-3.5 py-3 rounded-2xl bg-[#F8FAFF] hover:bg-[#EBF3FF] border border-blue-100 flex items-center justify-between gap-3 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-3 min-w-0 text-left">
+                    <div className="relative w-10 h-10 rounded-xl bg-white border border-blue-100 text-[#0066FF] flex items-center justify-center shrink-0">
+                      <Bell className="w-5 h-5" />
+                      <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-[#0066FF]" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-sm font-extrabold text-[#111827] truncate">
+                        Notifications &amp; Incoming Call Alert
+                      </div>
+                      <div className="text-xs font-medium text-[#526074] truncate">
+                        Test incoming call ringtone &amp; alert banner
+                      </div>
+                    </div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-lg bg-[#EBF3FF] text-[#0066FF] text-xs font-bold shrink-0">
+                    Open
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveScreen('settings')}
+                  className="w-full px-3.5 py-3 rounded-2xl bg-[#F8FAFF] hover:bg-[#EBF3FF] border border-blue-100 flex items-center justify-between gap-3 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-3 min-w-0 text-left">
+                    <div className="w-10 h-10 rounded-xl bg-[#0066FF] text-white flex items-center justify-center shrink-0">
+                      <Settings className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-sm font-extrabold text-[#111827] truncate">
+                        Settings
+                      </div>
+                      <div className="text-xs font-medium text-[#526074] truncate">
+                        Audio boost, call quality, privacy &amp; preferences
+                      </div>
+                    </div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-lg bg-[#EBF3FF] text-[#0066FF] text-xs font-bold shrink-0">
+                    Manage
+                  </span>
+                </button>
+              </section>
             </motion.div>
           )}
 
@@ -2466,231 +2462,311 @@ function LetsTalkAppContent() {
 
           {/* ======================================================
               3RD TAB: CHAT TAB
+              First shows the Contacts list; clicking a contact slides in the chat from Right to Left
              ====================================================== */}
           {activeScreen === 'main' && activeTab === 'chat' && (
             <motion.div
-              key="tab-chat"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.16 }}
-              className="fixed inset-0 z-50 bg-white flex flex-col"
+              key="tab-chat-list"
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              className="max-w-2xl mx-auto space-y-4"
             >
-              {/* Top App Bar */}
-              <div className="bg-white border-b border-[#E5E7EB] px-3 py-2.5 flex items-center justify-between gap-2 shrink-0">
-                <div className="flex items-center gap-3 min-w-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveTab('home');
-                      setActiveScreen('main');
-                    }}
-                    aria-label="Back"
-                    className="w-9 h-9 rounded-full hover:bg-slate-100 flex items-center justify-center text-[#5F6368] shrink-0 cursor-pointer"
-                  >
-                    <ArrowLeft className="w-6 h-6" strokeWidth={2} />
-                  </button>
-
-                  <div
-                    className={`w-10 h-10 rounded-full ${currentChatPartner.avatarColor} text-white font-bold text-base flex items-center justify-center shrink-0 overflow-hidden`}
-                  >
-                    {currentChatPartner.initial}
-                  </div>
-
-                  <div className="min-w-0">
-                    <div className="text-[18px] font-bold text-[#202124] truncate leading-tight">
-                      {currentChatPartner.name}
-                    </div>
-                    <div className="flex items-center gap-1.5 mt-0.5">
-                      <span className="w-2 h-2 rounded-full bg-[#10B981] shrink-0" />
-                      <span className="text-[13px] text-[#5F6368] truncate">
-                        Online • {formatUsername(currentChatPartner.username)}
-                      </span>
-                    </div>
-                  </div>
+              <div className="flex items-center justify-between px-1">
+                <div>
+                  <h2 className="text-xl font-extrabold text-[#111827]">Chats</h2>
+                  <p className="text-xs font-medium text-[#526074]">
+                    Select a contact to start messaging
+                  </p>
                 </div>
-
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => startAudioCall(currentChatPartner)}
-                    aria-label="Call"
-                    className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-[#5F6368] cursor-pointer"
-                  >
-                    <Phone className="w-5 h-5" strokeWidth={2} />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => startVideoCall(currentChatPartner)}
-                    aria-label="Video Call & Options"
-                    className="relative w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-[#5F6368] cursor-pointer"
-                  >
-                    <MoreVertical className="w-5 h-5" strokeWidth={2} />
-                    <span className="absolute top-2 right-2 w-2.5 h-2.5 rounded-full bg-[#1A73E8]" />
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={openAddContactSearchScreen}
+                  className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white text-xs sm:text-sm font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <UserPlus className="w-4 h-4" />
+                  <span>New Chat</span>
+                </button>
               </div>
 
-              {/* Quick Contact Switcher Bar (if user has multiple saved contacts) */}
-              {contacts.length > 1 && (
-                <div className="bg-[#F8FAFC] border-b border-[#E5E7EB] px-4 py-2 flex items-center gap-2 overflow-x-auto shrink-0">
-                  {contacts.map((c) => {
-                    const isCurrent =
-                      sanitizeUsername(c.username) ===
-                      sanitizeUsername(currentChatPartner.username);
+              {contacts.length === 0 ? (
+                <div className="bg-white rounded-[24px] p-10 border border-blue-100 text-center">
+                  <div className="w-16 h-16 mx-auto rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
+                    <MessageSquare className="w-8 h-8" />
+                  </div>
+                  <h3 className="mt-4 text-lg font-extrabold text-[#111827]">
+                    No contacts for chat yet
+                  </h3>
+                  <p className="mt-1 text-sm text-[#526074]">
+                    Add a friend by their @username first, then tap their name here to open chat.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={openAddContactSearchScreen}
+                    className="mt-5 min-h-[48px] px-6 py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white font-bold text-sm inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <Search className="w-4 h-4" />
+                    <span>Search @username &amp; Add Contact</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {contacts.map((contact) => {
+                    const thread = chatThreads[sanitizeUsername(contact.username)] || [];
+                    const lastMsg = thread.length > 0 ? thread[thread.length - 1] : null;
                     return (
                       <button
-                        key={c.id}
+                        key={contact.id}
                         type="button"
-                        onClick={() => setActiveChatContact(c)}
-                        className={`px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer ${
-                          isCurrent
-                            ? 'bg-[#1A73E8] text-white'
-                            : 'bg-white border border-[#DADCE0] text-[#3C4043] hover:bg-slate-100'
-                        }`}
+                        onClick={() => {
+                          playTapSound();
+                          setActiveChatContact(contact);
+                          setSelectedContact(contact);
+                        }}
+                        className="w-full text-left bg-white hover:bg-[#F8FAFF] rounded-[20px] px-4 py-3.5 border border-blue-100 flex items-center justify-between gap-3 transition-colors cursor-pointer"
                       >
-                        <span>{c.name}</span>
+                        <div className="flex items-center gap-3.5 min-w-0">
+                          <div
+                            className={`w-12 h-12 rounded-full ${contact.avatarColor} text-white font-bold text-xl flex items-center justify-center shrink-0`}
+                          >
+                            {contact.initial}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-base font-bold text-[#111827] truncate">
+                              {contact.name}
+                            </div>
+                            <div className="text-xs font-mono font-semibold text-[#0066FF] truncate">
+                              {formatUsername(contact.username)}
+                            </div>
+                            <div className="text-xs text-[#64748B] truncate mt-0.5">
+                              {lastMsg
+                                ? lastMsg.text || `Shared ${lastMsg.attachmentType || 'attachment'}`
+                                : 'Tap to open chat'}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col items-end gap-1 shrink-0">
+                          {lastMsg && (
+                            <span className="text-[11px] font-semibold text-[#64748B]">
+                              {lastMsg.time}
+                            </span>
+                          )}
+                          <span className="w-9 h-9 rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
+                            <MessageSquare className="w-4 h-4" />
+                          </span>
+                        </div>
                       </button>
                     );
                   })}
                 </div>
               )}
 
-              {/* Messages Conversation Area */}
-              <div className="flex-1 overflow-y-auto px-4 pt-6 pb-2 flex flex-col justify-end space-y-3 bg-white max-w-2xl w-full mx-auto">
-                {/* Date Pill */}
-                <div className="flex justify-center my-1">
-                  <span className="px-3.5 py-1 rounded-full bg-[#7A8086] text-white text-[12px] font-semibold">
-                    Today
-                  </span>
-                </div>
-
-                {/* Dynamic Messages for the Selected Contact */}
-                {(chatThreads[sanitizeUsername(currentChatPartner.username)] || []).length ===
-                0 ? (
-                  <div className="py-6 text-center space-y-1">
-                    <p className="text-sm font-semibold text-[#5F6368]">
-                      Start a conversation with {currentChatPartner.name}
-                    </p>
-                    <p className="text-xs text-[#80868B]">
-                      Messages, photos, videos, and files are end-to-end encrypted
-                    </p>
-                  </div>
-                ) : (
-                  (chatThreads[sanitizeUsername(currentChatPartner.username)] || []).map((msg) => (
-                    <div
-                      key={msg.id}
-                      className={`flex flex-col ${
-                        msg.sender === 'me' ? 'items-end' : 'items-start'
-                      } space-y-1`}
-                    >
-                      <div className="flex items-center gap-1.5 max-w-[85%]">
-                        <div
-                          className={`px-4 py-2.5 rounded-[22px] text-[16px] leading-snug ${
-                            msg.sender === 'me'
-                              ? 'bg-[#E8F0FE] text-[#174EA6]'
-                              : 'bg-[#F1F3F4] text-[#202124]'
-                          }`}
+              {/* Active Chat Conversation Overlay: Automatically slides in from Right to Left when a contact is clicked */}
+              <AnimatePresence>
+                {activeChatContact && (
+                  <motion.div
+                    key={`chat-room-${activeChatContact.username}`}
+                    initial={{ x: '100%' }}
+                    animate={{ x: 0 }}
+                    exit={{ x: '100%' }}
+                    transition={{ type: 'tween', duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+                    className="fixed inset-0 z-50 bg-white flex flex-col shadow-2xl"
+                  >
+                    {/* Top App Bar */}
+                    <div className="bg-white border-b border-[#E5E7EB] px-3 py-2.5 flex items-center justify-between gap-2 shrink-0">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => setActiveChatContact(null)}
+                          aria-label="Back to chat contacts"
+                          className="w-9 h-9 rounded-full hover:bg-slate-100 flex items-center justify-center text-[#5F6368] shrink-0 cursor-pointer"
                         >
-                          {msg.attachmentUrl && msg.attachmentType === 'image' && (
-                            <img
-                              src={msg.attachmentUrl}
-                              alt={msg.attachmentName || 'Shared photo'}
-                              className="rounded-2xl max-h-60 w-auto object-cover mb-1.5"
-                            />
-                          )}
-                          {msg.attachmentUrl && msg.attachmentType === 'video' && (
-                            <video
-                              src={msg.attachmentUrl}
-                              controls
-                              className="rounded-2xl max-h-60 w-auto mb-1.5"
-                            />
-                          )}
-                          {msg.attachmentUrl && msg.attachmentType === 'file' && (
-                            <a
-                              href={msg.attachmentUrl}
-                              download={msg.attachmentName}
-                              className="flex items-center gap-2 font-semibold underline"
-                            >
-                              <Paperclip className="w-4 h-4 shrink-0" />
-                              <span className="truncate max-w-[200px]">{msg.attachmentName}</span>
-                            </a>
-                          )}
-                          {msg.text && <div>{msg.text}</div>}
+                          <ArrowLeft className="w-6 h-6" strokeWidth={2} />
+                        </button>
+
+                        <div
+                          className={`w-10 h-10 rounded-full ${activeChatContact.avatarColor} text-white font-bold text-base flex items-center justify-center shrink-0 overflow-hidden`}
+                        >
+                          {activeChatContact.initial}
+                        </div>
+
+                        <div className="min-w-0">
+                          <div className="text-[18px] font-bold text-[#202124] truncate leading-tight">
+                            {activeChatContact.name}
+                          </div>
+                          <div className="flex items-center gap-1.5 mt-0.5">
+                            <span className="w-2 h-2 rounded-full bg-[#10B981] shrink-0" />
+                            <span className="text-[13px] text-[#5F6368] truncate">
+                              Online • {formatUsername(activeChatContact.username)}
+                            </span>
+                          </div>
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1 text-[12px] text-[#5F6368] px-1">
-                        {msg.sender === 'me' && (
-                          <CheckCheck className="w-4 h-4 text-[#5F6368]" strokeWidth={2} />
-                        )}
-                        <span>
-                          {msg.sender === 'me' ? `Delivered • ${msg.time}` : msg.time}
-                        </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => startAudioCall(activeChatContact)}
+                          aria-label="Call"
+                          className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-[#5F6368] cursor-pointer"
+                        >
+                          <Phone className="w-5 h-5" strokeWidth={2} />
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => startVideoCall(activeChatContact)}
+                          aria-label="Video Call"
+                          className="relative w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-[#5F6368] cursor-pointer"
+                        >
+                          <Video className="w-5 h-5" strokeWidth={2} />
+                        </button>
                       </div>
                     </div>
-                  ))
+
+                    {/* Messages Conversation Area */}
+                    <div className="flex-1 overflow-y-auto px-4 pt-6 pb-2 flex flex-col justify-end space-y-3 bg-white max-w-2xl w-full mx-auto">
+                      {/* Date Pill */}
+                      <div className="flex justify-center my-1">
+                        <span className="px-3.5 py-1 rounded-full bg-[#7A8086] text-white text-[12px] font-semibold">
+                          Today
+                        </span>
+                      </div>
+
+                      {/* Dynamic Messages for the Selected Contact */}
+                      {(chatThreads[sanitizeUsername(activeChatContact.username)] || []).length ===
+                      0 ? (
+                        <div className="py-6 text-center space-y-1">
+                          <p className="text-sm font-semibold text-[#5F6368]">
+                            Start a conversation with {activeChatContact.name}
+                          </p>
+                          <p className="text-xs text-[#80868B]">
+                            Messages, photos, videos, and files are end-to-end encrypted
+                          </p>
+                        </div>
+                      ) : (
+                        (chatThreads[sanitizeUsername(activeChatContact.username)] || []).map(
+                          (msg) => (
+                            <div
+                              key={msg.id}
+                              className={`flex flex-col ${
+                                msg.sender === 'me' ? 'items-end' : 'items-start'
+                              } space-y-1`}
+                            >
+                              <div className="flex items-center gap-1.5 max-w-[85%]">
+                                <div
+                                  className={`px-4 py-2.5 rounded-[22px] text-[16px] leading-snug ${
+                                    msg.sender === 'me'
+                                      ? 'bg-[#E8F0FE] text-[#174EA6]'
+                                      : 'bg-[#F1F3F4] text-[#202124]'
+                                  }`}
+                                >
+                                  {msg.attachmentUrl && msg.attachmentType === 'image' && (
+                                    <img
+                                      src={msg.attachmentUrl}
+                                      alt={msg.attachmentName || 'Shared photo'}
+                                      className="rounded-2xl max-h-60 w-auto object-cover mb-1.5"
+                                    />
+                                  )}
+                                  {msg.attachmentUrl && msg.attachmentType === 'video' && (
+                                    <video
+                                      src={msg.attachmentUrl}
+                                      controls
+                                      className="rounded-2xl max-h-60 w-auto mb-1.5"
+                                    />
+                                  )}
+                                  {msg.attachmentUrl && msg.attachmentType === 'file' && (
+                                    <a
+                                      href={msg.attachmentUrl}
+                                      download={msg.attachmentName}
+                                      className="flex items-center gap-2 font-semibold underline"
+                                    >
+                                      <Paperclip className="w-4 h-4 shrink-0" />
+                                      <span className="truncate max-w-[200px]">
+                                        {msg.attachmentName}
+                                      </span>
+                                    </a>
+                                  )}
+                                  {msg.text && <div>{msg.text}</div>}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1 text-[12px] text-[#5F6368] px-1">
+                                {msg.sender === 'me' && (
+                                  <CheckCheck className="w-4 h-4 text-[#5F6368]" strokeWidth={2} />
+                                )}
+                                <span>
+                                  {msg.sender === 'me' ? `Delivered • ${msg.time}` : msg.time}
+                                </span>
+                              </div>
+                            </div>
+                          )
+                        )
+                      )}
+                    </div>
+
+                    {/* Bottom Composer Area:
+                        Left side: Single File / Image / Video Share option
+                        Right side: Send button */}
+                    <form
+                      onSubmit={handleSendChatMessage}
+                      className="border-t border-[#E5E7EB] bg-white px-4 pt-2.5 pb-3.5 shrink-0 max-w-2xl w-full mx-auto"
+                    >
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept="image/*,video/*,*/*"
+                        onChange={handleFileShareChange}
+                        className="hidden"
+                      />
+
+                      <input
+                        type="text"
+                        value={chatInputText}
+                        onChange={(e) => setChatInputText(e.target.value)}
+                        placeholder="Send message"
+                        className="w-full bg-transparent text-[17px] text-[#202124] placeholder:text-[#80868B] focus:outline-none py-1"
+                      />
+
+                      <div className="flex items-center justify-between pt-2">
+                        {/* Left Side: Only 1 single option for File / Image / Video Share */}
+                        <div className="flex items-center">
+                          <button
+                            type="button"
+                            onClick={() => fileInputRef.current?.click()}
+                            aria-label="Share file, image, or video"
+                            className="w-10 h-10 rounded-full text-[#5F6368] hover:bg-slate-100 hover:text-[#202124] flex items-center justify-center transition-colors cursor-pointer"
+                          >
+                            <Paperclip className="w-6 h-6" strokeWidth={2} />
+                          </button>
+                        </div>
+
+                        {/* Right Side: Circular Green Send Button */}
+                        <div className="flex items-center">
+                          <button
+                            type="submit"
+                            aria-label="Send message"
+                            className="w-11 h-11 rounded-full bg-[#1E8E3E] hover:bg-[#188038] active:scale-95 text-white flex items-center justify-center shadow-xs transition-all cursor-pointer"
+                          >
+                            <svg
+                              width="20"
+                              height="20"
+                              viewBox="0 0 24 24"
+                              fill="currentColor"
+                              aria-hidden="true"
+                              className="translate-x-0.5"
+                            >
+                              <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
+                            </svg>
+                          </button>
+                        </div>
+                      </div>
+                    </form>
+                  </motion.div>
                 )}
-              </div>
-
-              {/* Bottom Composer Area:
-                  Left side: Single File / Image / Video Share option
-                  Right side: Send button */}
-              <form
-                onSubmit={handleSendChatMessage}
-                className="border-t border-[#E5E7EB] bg-white px-4 pt-2.5 pb-3.5 shrink-0 max-w-2xl w-full mx-auto"
-              >
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/*,video/*,*/*"
-                  onChange={handleFileShareChange}
-                  className="hidden"
-                />
-
-                <input
-                  type="text"
-                  value={chatInputText}
-                  onChange={(e) => setChatInputText(e.target.value)}
-                  placeholder="Send message"
-                  className="w-full bg-transparent text-[17px] text-[#202124] placeholder:text-[#80868B] focus:outline-none py-1"
-                />
-
-                <div className="flex items-center justify-between pt-2">
-                  {/* Left Side: Only 1 single option for File / Image / Video Share */}
-                  <div className="flex items-center">
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      aria-label="Share file, image, or video"
-                      className="w-10 h-10 rounded-full text-[#5F6368] hover:bg-slate-100 hover:text-[#202124] flex items-center justify-center transition-colors cursor-pointer"
-                    >
-                      <Paperclip className="w-6 h-6" strokeWidth={2} />
-                    </button>
-                  </div>
-
-                  {/* Right Side: Circular Green Send Button */}
-                  <div className="flex items-center">
-                    <button
-                      type="submit"
-                      aria-label="Send message"
-                      className="w-11 h-11 rounded-full bg-[#1E8E3E] hover:bg-[#188038] active:scale-95 text-white flex items-center justify-center shadow-xs transition-all cursor-pointer"
-                    >
-                      <svg
-                        width="20"
-                        height="20"
-                        viewBox="0 0 24 24"
-                        fill="currentColor"
-                        aria-hidden="true"
-                        className="translate-x-0.5"
-                      >
-                        <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
-                      </svg>
-                    </button>
-                  </div>
-                </div>
-              </form>
+              </AnimatePresence>
             </motion.div>
           )}
 
@@ -3609,6 +3685,7 @@ function LetsTalkAppContent() {
         <button
           type="button"
           onClick={() => {
+            setActiveChatContact(null);
             setActiveScreen('main');
             setActiveTab('chat');
           }}

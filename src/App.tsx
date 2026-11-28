@@ -426,13 +426,13 @@ function LetsTalkAppContent() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [isGoogleConnected, setIsGoogleConnected] = useState(false);
-  const [userEmail, setUserEmail] = useState('sameerchoudhary0963@gmail.com');
-  const [myName, setMyName] = useState('Sameer Choudhary');
+  const [userEmail, setUserEmail] = useState('');
+  const [myName, setMyName] = useState('');
   const [userPhotoUrl, setUserPhotoUrl] = useState<string | null>(null);
   const [profileCreatedAt, setProfileCreatedAt] = useState<Timestamp | null>(null);
 
-  // Unique @username state & Global Taken Usernames Registry
-  const [myUsername, setMyUsername] = useState<string>(() => getOrIssueInitialUsername());
+  // Unique @username state (only populated when user is signed in) & Global Taken Usernames Registry
+  const [myUsername, setMyUsername] = useState<string>('');
   const [takenUsernames, setTakenUsernames] = useState<string[]>(() => loadTakenUsernamesRegistry());
   const [cloudCheckingUsername, setCloudCheckingUsername] = useState(false);
   const [cloudTakenMap, setCloudTakenMap] = useState<Record<string, boolean>>({});
@@ -556,7 +556,7 @@ function LetsTalkAppContent() {
             const batch = writeBatch(db);
             const displayName = (
               user.displayName ||
-              (user.email ? user.email.split('@')[0] : 'Sameer Choudhary')
+              (user.email ? user.email.split('@')[0] : 'LetsTalk User')
             ).slice(0, 60);
             batch.set(doc(db, 'usernames', chosenUsername), {
               uid: user.uid,
@@ -584,6 +584,9 @@ function LetsTalkAppContent() {
         }
       } else {
         setIsGoogleConnected(false);
+        setUserEmail('');
+        setMyName('');
+        setMyUsername('');
         setUserPhotoUrl(null);
       }
     });
@@ -860,7 +863,16 @@ function LetsTalkAppContent() {
     }
     setFirebaseUser(null);
     setIsGoogleConnected(false);
+    setUserEmail('');
+    setMyName('');
+    setMyUsername('');
     setUserPhotoUrl(null);
+    setContacts([]);
+    try {
+      localStorage.removeItem(MY_USERNAME_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
   };
 
   const handleCopyUsername = () => {
@@ -912,7 +924,7 @@ function LetsTalkAppContent() {
 
         const batch = writeBatch(db);
         const oldUsername = sanitizeUsername(myUsername);
-        const displayName = (myName || 'Sameer Choudhary').slice(0, 60);
+        const displayName = (myName || firebaseUser.displayName || 'LetsTalk User').slice(0, 60);
 
         batch.set(doc(db, 'usernames', cleanDraft), {
           uid: firebaseUser.uid,
@@ -1343,7 +1355,7 @@ function LetsTalkAppContent() {
           await setDoc(doc(db, 'calls', callId), {
             callerUid: firebaseUser.uid,
             callerUsername: sanitizeUsername(myUsername),
-            callerName: (myName || 'Sameer Choudhary').slice(0, 60),
+            callerName: (myName || formatDisplayNameFromUsername(myUsername) || 'LetsTalk User').slice(0, 60),
             calleeUid,
             calleeUsername: targetUsername,
             callType: mode,
@@ -2128,153 +2140,127 @@ function LetsTalkAppContent() {
                 </span>
               </div>
 
-              {/* Card 1: Permanent Unique @username Card */}
+              {/* Card 1: Profile & @username Card (Shows Sign In by default until user logs in; shows @username + direct Log Out after login) */}
               <section className="bg-white rounded-[24px] p-5 border border-blue-100 space-y-4">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    {userPhotoUrl ? (
-                      <img
-                        src={userPhotoUrl}
-                        alt={myName}
-                        referrerPolicy="no-referrer"
-                        className="w-16 h-16 rounded-full object-cover border-2 border-[#0066FF] shrink-0"
-                      />
-                    ) : (
+                {!isGoogleConnected ? (
+                  <>
+                    <div className="flex items-center gap-3.5">
                       <div className="w-16 h-16 rounded-full bg-gradient-to-br from-[#3594FF] to-[#0055D4] flex items-center justify-center shrink-0">
                         <User className="w-8 h-8 text-white fill-white" />
                       </div>
+                      <div className="min-w-0 flex-1">
+                        <h3 className="text-[19px] font-extrabold text-[#111827] truncate leading-snug">
+                          Sign in to LetsTalk
+                        </h3>
+                        <p className="text-xs font-medium text-[#526074] mt-0.5">
+                          Sign in with Google to create and view your unique @username
+                        </p>
+                      </div>
+                    </div>
+
+                    {authError && (
+                      <div className="rounded-2xl bg-rose-50 border border-rose-200 p-3 text-left flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                        <div className="text-xs font-semibold text-rose-700">{authError}</div>
+                      </div>
                     )}
-                    <div className="min-w-0">
-                      <h3 className="text-[19px] font-extrabold text-[#111827] truncate leading-snug">
-                        {myName}
-                      </h3>
-                      <div className="mt-1 flex items-center gap-1.5">
-                        <span className="px-2.5 py-0.5 rounded-lg bg-[#EBF3FF] text-[#0055D4] font-extrabold font-mono text-sm">
-                          {formatUsername(myUsername)}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
 
-                  <button
-                    type="button"
-                    onClick={handleCopyUsername}
-                    aria-label="Copy Username"
-                    className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#F5F9FF] hover:bg-[#EBF3FF] border border-blue-200 text-[#0066FF] text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
-                  >
-                    {copiedUsername ? (
-                      <>
-                        <Check className="w-4 h-4" />
-                        <span>Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-4 h-4" />
-                        <span>Copy</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-
-                <div className="pt-3 border-t border-blue-50 flex items-center justify-between gap-3 flex-wrap">
-                  <div className="text-xs font-medium text-[#526074]">
-                    Share your <span className="font-mono font-bold text-[#0066FF]">{formatUsername(myUsername)}</span> so friends can add and call you.
-                  </div>
-                  <button
-                    type="button"
-                    onClick={openClaimUsernameModal}
-                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white text-xs font-bold cursor-pointer shrink-0"
-                  >
-                    Change @username
-                  </button>
-                </div>
-              </section>
-
-              {/* Card 2: Google / Gmail Login System Card */}
-              <section className="bg-white rounded-[24px] p-5 border border-blue-100 space-y-4">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    <div className="w-11 h-11 rounded-2xl bg-[#F5F9FF] border border-blue-100 flex items-center justify-center shrink-0">
-                      <GoogleIcon className="w-5 h-5" />
-                    </div>
-                    <div>
-                      <h3 className="text-base font-extrabold text-[#111827]">
-                        Google / Gmail Login
-                      </h3>
-                      <p className="text-xs font-medium text-[#526074]">
-                        Lock your @username permanently to your Gmail account
-                      </p>
-                    </div>
-                  </div>
-                  <span
-                    className={`px-2.5 py-1 rounded-full text-xs font-bold ${
-                      isGoogleConnected
-                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                        : 'bg-blue-50 text-[#0066FF] border border-blue-200'
-                    }`}
-                  >
-                    {isGoogleConnected ? 'Connected' : 'Ready'}
-                  </span>
-                </div>
-
-                <div className="rounded-2xl bg-[#F8FAFF] border border-blue-100 p-3.5 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <GoogleIcon className="w-4 h-4 shrink-0" />
-                    <div className="min-w-0">
-                      <div className="text-xs font-bold text-[#111827] truncate">
-                        {userEmail || 'No Gmail linked yet'}
-                      </div>
-                      <div className="text-[11px] font-medium text-[#64748B]">
-                        {isGoogleConnected
-                          ? 'Verified Google Account • Contacts & @username synced'
-                          : 'Sign in with Google to sync across all devices'}
-                      </div>
-                    </div>
-                  </div>
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                </div>
-
-                {authError && (
-                  <div className="rounded-2xl bg-rose-50 border border-rose-200 p-3 text-left flex items-start gap-2">
-                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                    <div className="text-xs font-semibold text-rose-700">{authError}</div>
-                  </div>
-                )}
-
-                <div className="flex flex-col sm:flex-row gap-2.5">
-                  <button
-                    type="button"
-                    onClick={handleGoogleSignIn}
-                    disabled={isSigningIn}
-                    className="flex-1 min-h-[48px] px-4 py-2.5 rounded-2xl bg-[#0066FF] hover:bg-[#0055D4] disabled:opacity-70 text-white font-bold text-sm flex items-center justify-center gap-2.5 transition-all cursor-pointer"
-                  >
-                    <div className="w-6 h-6 rounded-full bg-white flex items-center justify-center shrink-0">
-                      {isSigningIn ? (
-                        <RefreshCw className="w-3.5 h-3.5 text-[#0066FF] animate-spin" />
-                      ) : (
-                        <GoogleIcon className="w-3.5 h-3.5" />
-                      )}
-                    </div>
-                    <span>
-                      {isSigningIn
-                        ? 'Connecting Google...'
-                        : isGoogleConnected
-                        ? 'Switch Google / Gmail Account'
-                        : 'Sign in with Google / Gmail'}
-                    </span>
-                  </button>
-
-                  {isGoogleConnected && (
                     <button
                       type="button"
-                      onClick={handleSignOut}
-                      className="min-h-[48px] px-4 py-2.5 rounded-2xl bg-white hover:bg-rose-50 border border-blue-100 hover:border-rose-200 text-rose-600 font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                      onClick={handleGoogleSignIn}
+                      disabled={isSigningIn}
+                      className="w-full min-h-[48px] px-4 py-2.5 rounded-2xl bg-[#0066FF] hover:bg-[#0055D4] disabled:opacity-70 text-white font-bold text-sm flex items-center justify-center gap-2.5 transition-all cursor-pointer"
                     >
-                      <LogOut className="w-4 h-4" />
-                      <span>Sign Out</span>
+                      <div className="w-6 h-6 rounded-full bg-white flex items-center justify-center shrink-0">
+                        {isSigningIn ? (
+                          <RefreshCw className="w-3.5 h-3.5 text-[#0066FF] animate-spin" />
+                        ) : (
+                          <GoogleIcon className="w-3.5 h-3.5" />
+                        )}
+                      </div>
+                      <span>
+                        {isSigningIn ? 'Signing in...' : 'Sign in with Google / Gmail'}
+                      </span>
                     </button>
-                  )}
-                </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        {userPhotoUrl ? (
+                          <img
+                            src={userPhotoUrl}
+                            alt={myName}
+                            referrerPolicy="no-referrer"
+                            className="w-16 h-16 rounded-full object-cover border-2 border-[#0066FF] shrink-0"
+                          />
+                        ) : (
+                          <div className="w-16 h-16 rounded-full bg-gradient-to-br from-[#3594FF] to-[#0055D4] flex items-center justify-center shrink-0">
+                            <User className="w-8 h-8 text-white fill-white" />
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <h3 className="text-[19px] font-extrabold text-[#111827] truncate leading-snug">
+                            {myName || 'LetsTalk User'}
+                          </h3>
+                          <div className="mt-1 flex items-center gap-1.5">
+                            <span className="px-2.5 py-0.5 rounded-lg bg-[#EBF3FF] text-[#0055D4] font-extrabold font-mono text-sm">
+                              {formatUsername(myUsername)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handleCopyUsername}
+                        aria-label="Copy Username"
+                        className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#F5F9FF] hover:bg-[#EBF3FF] border border-blue-200 text-[#0066FF] text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                      >
+                        {copiedUsername ? (
+                          <>
+                            <Check className="w-4 h-4" />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-4 h-4" />
+                            <span>Copy</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+
+                    <div className="pt-3 border-t border-blue-50 space-y-3">
+                      <div className="text-xs font-medium text-[#526074]">
+                        Share your{' '}
+                        <span className="font-mono font-bold text-[#0066FF]">
+                          {formatUsername(myUsername)}
+                        </span>{' '}
+                        so friends can add and call you.
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={openClaimUsernameModal}
+                          className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white text-xs font-bold cursor-pointer"
+                        >
+                          Change @username
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handleSignOut}
+                          className="min-h-[42px] px-4 py-2 rounded-xl bg-white hover:bg-rose-50 border border-rose-200 text-rose-600 font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                        >
+                          <LogOut className="w-4 h-4" />
+                          <span>Log Out</span>
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                )}
               </section>
 
               {/* Card 3: Notifications & App Settings inside Profile Section */}

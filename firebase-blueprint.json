@@ -1,0 +1,276 @@
+{
+  "entities": {
+    "UsernameClaim": {
+      "title": "UsernameClaim",
+      "description": "Publicly addressable unique @username reservation document without PII.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner who claimed this username.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "username": {
+          "type": "string",
+          "description": "The normalized lowercase unique username matching the document ID.",
+          "minLength": 3,
+          "maxLength": 20,
+          "pattern": "^[a-z0-9_]{3,20}$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Public display name for caller identification.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the username was claimed."
+        }
+      },
+      "required": ["uid", "username", "displayName", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User profile document linking a Firebase Auth UID to their active unique @username (no PII stored).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "username": {
+          "type": "string",
+          "description": "Currently active claimed @username for this user.",
+          "minLength": 3,
+          "maxLength": 20,
+          "pattern": "^[a-z0-9_]{3,20}$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User's public display name.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": ["uid", "username", "displayName", "createdAt", "updatedAt"]
+    },
+    "ContactRecord": {
+      "title": "ContactRecord",
+      "description": "Saved contact entry inside a user's private contacts subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the user who owns this contact entry.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name assigned to the contact.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "username": {
+          "type": "string",
+          "description": "The contact's unique @username.",
+          "minLength": 3,
+          "maxLength": 20,
+          "pattern": "^[a-z0-9_]{3,20}$"
+        },
+        "avatarColor": {
+          "type": "string",
+          "description": "Tailwind background color class for contact avatar.",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the contact was added."
+        }
+      },
+      "required": ["ownerId", "name", "username", "avatarColor", "createdAt"]
+    },
+    "CallSession": {
+      "title": "CallSession",
+      "description": "WebRTC P2P audio/video call signaling session between callerUid and calleeUid.",
+      "type": "object",
+      "properties": {
+        "callerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the caller initiating the call.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "callerUsername": {
+          "type": "string",
+          "description": "Caller's claimed @username.",
+          "minLength": 3,
+          "maxLength": 20,
+          "pattern": "^[a-z0-9_]{3,20}$"
+        },
+        "callerName": {
+          "type": "string",
+          "description": "Caller's display name.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "calleeUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the recipient being called.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "calleeUsername": {
+          "type": "string",
+          "description": "Callee's @username.",
+          "minLength": 3,
+          "maxLength": 20,
+          "pattern": "^[a-z0-9_]{3,20}$"
+        },
+        "callType": {
+          "type": "string",
+          "description": "Audio or video call mode.",
+          "enum": ["audio", "video"],
+          "minLength": 5,
+          "maxLength": 5
+        },
+        "status": {
+          "type": "string",
+          "description": "Call lifecycle state.",
+          "enum": ["ringing", "connected", "ended", "declined"],
+          "minLength": 5,
+          "maxLength": 10
+        },
+        "offerSdp": {
+          "type": "string",
+          "description": "WebRTC SDP offer string generated by caller.",
+          "minLength": 1,
+          "maxLength": 20000
+        },
+        "answerSdp": {
+          "type": "string",
+          "description": "WebRTC SDP answer string generated by callee (empty while ringing).",
+          "minLength": 0,
+          "maxLength": 20000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when call was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when call was last updated."
+        }
+      },
+      "required": [
+        "callerUid",
+        "callerUsername",
+        "callerName",
+        "calleeUid",
+        "calleeUsername",
+        "callType",
+        "status",
+        "offerSdp",
+        "answerSdp",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "IceCandidate": {
+      "title": "IceCandidate",
+      "description": "WebRTC ICE candidate exchanged inside a call session subcollection.",
+      "type": "object",
+      "properties": {
+        "callerUid": {
+          "type": "string",
+          "description": "UID of the call caller.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "calleeUid": {
+          "type": "string",
+          "description": "UID of the call callee.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderUid": {
+          "type": "string",
+          "description": "UID of the call participant who generated this ICE candidate.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "candidate": {
+          "type": "string",
+          "description": "ICE candidate string.",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "sdpMid": {
+          "type": "string",
+          "description": "SDP media stream identification tag.",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "sdpMLineIndex": {
+          "type": "number",
+          "description": "SDP media line index."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the candidate was added."
+        }
+      },
+      "required": ["callerUid", "calleeUid", "senderUid", "candidate", "sdpMid", "sdpMLineIndex", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/usernames/{username}": {
+      "schema": { "$ref": "#/entities/UsernameClaim" },
+      "description": "Global unique @username registry mapping lowercase usernames to owner UID and displayName."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile document keyed by Firebase Auth UID."
+    },
+    "/users/{userId}/contacts/{contactId}": {
+      "schema": { "$ref": "#/entities/ContactRecord" },
+      "description": "Private contacts subcollection owned by {userId}."
+    },
+    "/calls/{callId}": {
+      "schema": { "$ref": "#/entities/CallSession" },
+      "description": "WebRTC P2P signaling session documents accessible only to callerUid and calleeUid."
+    },
+    "/calls/{callId}/candidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/IceCandidate" },
+      "description": "WebRTC ICE candidates subcollection under /calls/{callId}."
+    }
+  }
+}

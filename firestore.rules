@@ -1,0 +1,391 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global Safety Net (Default-Deny Catch-All)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Phase 3: Hardened Global Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidUsernameId(uname) {
+      return uname is string && uname.size() >= 3 && uname.size() <= 20 && uname.matches('^[a-z0-9_]{3,20}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Validation Blueprint: UsernameClaim (/usernames/{username})
+    function isValidUsernameClaim(data, usernameParam) {
+      return data.keys().hasAll(['uid', 'username', 'displayName', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'username', 'displayName', 'createdAt'])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.uid == request.auth.uid
+        && data.username is string
+        && data.username.size() >= 3
+        && data.username.size() <= 20
+        && data.username.matches('^[a-z0-9_]{3,20}$')
+        && data.username == usernameParam
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 60
+        && data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint: UserProfile (/users/{userId})
+    function isValidUserProfile(data, userIdParam) {
+      return data.keys().hasAll(['uid', 'username', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'username', 'displayName', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.uid == request.auth.uid
+        && data.uid == userIdParam
+        && data.username is string
+        && data.username.size() >= 3
+        && data.username.size() <= 20
+        && data.username.matches('^[a-z0-9_]{3,20}$')
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 60
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: ContactRecord (/users/{userId}/contacts/{contactId})
+    function isValidContactRecord(data, userIdParam) {
+      return data.keys().hasAll(['ownerId', 'name', 'username', 'avatarColor', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'username', 'avatarColor', 'createdAt'])
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userIdParam
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 60
+        && data.username is string
+        && data.username.size() >= 3
+        && data.username.size() <= 20
+        && data.username.matches('^[a-z0-9_]{3,20}$')
+        && data.avatarColor is string
+        && data.avatarColor.size() >= 1
+        && data.avatarColor.size() <= 30
+        && data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint: CallSession (/calls/{callId})
+    function isValidCallSession(data) {
+      return data.keys().hasAll([
+          'callerUid',
+          'callerUsername',
+          'callerName',
+          'calleeUid',
+          'calleeUsername',
+          'callType',
+          'status',
+          'offerSdp',
+          'answerSdp',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'callerUid',
+          'callerUsername',
+          'callerName',
+          'calleeUid',
+          'calleeUsername',
+          'callType',
+          'status',
+          'offerSdp',
+          'answerSdp',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.callerUid is string
+        && data.callerUid.size() >= 1
+        && data.callerUid.size() <= 128
+        && data.callerUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.callerUsername is string
+        && data.callerUsername.size() >= 3
+        && data.callerUsername.size() <= 20
+        && data.callerUsername.matches('^[a-z0-9_]{3,20}$')
+        && data.callerName is string
+        && data.callerName.size() >= 1
+        && data.callerName.size() <= 60
+        && data.calleeUid is string
+        && data.calleeUid.size() >= 1
+        && data.calleeUid.size() <= 128
+        && data.calleeUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.calleeUsername is string
+        && data.calleeUsername.size() >= 3
+        && data.calleeUsername.size() <= 20
+        && data.calleeUsername.matches('^[a-z0-9_]{3,20}$')
+        && data.callType is string
+        && data.callType.size() == 5
+        && (data.callType == 'audio' || data.callType == 'video')
+        && data.status is string
+        && data.status.size() >= 5
+        && data.status.size() <= 10
+        && (data.status == 'ringing' || data.status == 'connected' || data.status == 'ended' || data.status == 'declined')
+        && data.offerSdp is string
+        && data.offerSdp.size() >= 1
+        && data.offerSdp.size() <= 20000
+        && data.answerSdp is string
+        && data.answerSdp.size() >= 0
+        && data.answerSdp.size() <= 20000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: IceCandidate (/calls/{callId}/candidates/{candidateId})
+    function isValidIceCandidate(data) {
+      return data.keys().hasAll(['callerUid', 'calleeUid', 'senderUid', 'candidate', 'sdpMid', 'sdpMLineIndex', 'createdAt'])
+        && data.keys().hasOnly(['callerUid', 'calleeUid', 'senderUid', 'candidate', 'sdpMid', 'sdpMLineIndex', 'createdAt'])
+        && data.callerUid is string
+        && data.callerUid.size() >= 1
+        && data.callerUid.size() <= 128
+        && data.callerUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.calleeUid is string
+        && data.calleeUid.size() >= 1
+        && data.calleeUid.size() <= 128
+        && data.calleeUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.senderUid is string
+        && data.senderUid.size() >= 1
+        && data.senderUid.size() <= 128
+        && data.senderUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.senderUid == request.auth.uid
+        && (data.senderUid == data.callerUid || data.senderUid == data.calleeUid)
+        && data.candidate is string
+        && data.candidate.size() >= 1
+        && data.candidate.size() <= 2000
+        && data.sdpMid is string
+        && data.sdpMid.size() >= 0
+        && data.sdpMid.size() <= 64
+        && data.sdpMLineIndex is number
+        && data.sdpMLineIndex >= 0
+        && data.sdpMLineIndex <= 32
+        && data.createdAt is timestamp;
+    }
+
+    function isCallParticipant(callDoc) {
+      return callDoc.callerUid == request.auth.uid || callDoc.calleeUid == request.auth.uid;
+    }
+
+    // =====================================================================
+    // 1. GLOBAL UNIQUE @USERNAME REGISTRY (/usernames/{username})
+    // =====================================================================
+    match /usernames/{username} {
+      allow get: if isSignedIn() && isValidUsernameId(username);
+      allow list: if isSignedIn() && existing().uid == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidUsernameId(username)
+        && isValidUsernameClaim(incoming(), username)
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.username == username;
+
+      allow update: if isVerifiedUser()
+        && isValidUsernameId(username)
+        && isValidUsernameClaim(incoming(), username)
+        && existing().uid == request.auth.uid
+        && incoming().uid == existing().uid
+        && incoming().username == existing().username
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName']);
+
+      allow delete: if isVerifiedUser()
+        && isValidUsernameId(username)
+        && existing().uid == request.auth.uid;
+    }
+
+    // =====================================================================
+    // 2. USER PROFILES (/users/{userId})
+    // =====================================================================
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/usernames/$(incoming().username))
+        && getAfter(/databases/$(database)/documents/usernames/$(incoming().username)).data.uid == request.auth.uid;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && existing().uid == request.auth.uid
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'displayName', 'updatedAt'])
+        && existsAfter(/databases/$(database)/documents/usernames/$(incoming().username))
+        && getAfter(/databases/$(database)/documents/usernames/$(incoming().username)).data.uid == request.auth.uid;
+
+      allow delete: if false;
+
+      // =====================================================================
+      // 3. PRIVATE CONTACTS SUBCOLLECTION (/users/{userId}/contacts/{contactId})
+      // =====================================================================
+      match /contacts/{contactId} {
+        allow get: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(contactId)
+          && request.auth.uid == userId
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isSignedIn()
+          && request.auth.uid == userId
+          && existing().ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(contactId)
+          && request.auth.uid == userId
+          && isValidContactRecord(incoming(), userId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(contactId)
+          && isValidContactRecord(incoming(), userId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().username == existing().username
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'avatarColor'])
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(contactId)
+          && request.auth.uid == userId
+          && existing().ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+    }
+
+    // =====================================================================
+    // 4. WEBRTC P2P CALL SIGNALING SESSIONS (/calls/{callId})
+    // =====================================================================
+    match /calls/{callId} {
+      allow get: if isSignedIn()
+        && isValidId(callId)
+        && isCallParticipant(existing());
+
+      allow list: if isSignedIn()
+        && (existing().callerUid == request.auth.uid || existing().calleeUid == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(callId)
+        && isValidCallSession(incoming())
+        && incoming().callerUid == request.auth.uid
+        && incoming().status == 'ringing'
+        && incoming().answerSdp == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(incoming().callerUid))
+        && exists(/databases/$(database)/documents/users/$(incoming().calleeUid));
+
+      allow update: if isVerifiedUser()
+        && isValidId(callId)
+        && isValidCallSession(incoming())
+        && existing().status != 'ended'
+        && existing().status != 'declined'
+        && incoming().callerUid == existing().callerUid
+        && incoming().callerUsername == existing().callerUsername
+        && incoming().callerName == existing().callerName
+        && incoming().calleeUid == existing().calleeUid
+        && incoming().calleeUsername == existing().calleeUsername
+        && incoming().callType == existing().callType
+        && incoming().offerSdp == existing().offerSdp
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Callee answers a ringing call with an SDP answer
+          (
+            existing().calleeUid == request.auth.uid
+            && existing().status == 'ringing'
+            && incoming().status == 'connected'
+            && incoming().answerSdp.size() >= 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'answerSdp', 'updatedAt'])
+          )
+          ||
+          // Action 2: Callee declines a ringing call
+          (
+            existing().calleeUid == request.auth.uid
+            && existing().status == 'ringing'
+            && incoming().status == 'declined'
+            && incoming().answerSdp == existing().answerSdp
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+          ||
+          // Action 3: Caller or Callee hangs up / ends an active or ringing call
+          (
+            isCallParticipant(existing())
+            && incoming().status == 'ended'
+            && incoming().answerSdp == existing().answerSdp
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+
+      allow delete: if false;
+
+      // =====================================================================
+      // 5. WEBRTC ICE CANDIDATES SUBCOLLECTION (/calls/{callId}/candidates/{candidateId})
+      // =====================================================================
+      match /candidates/{candidateId} {
+        allow get: if isSignedIn()
+          && isValidId(callId)
+          && isValidId(candidateId)
+          && exists(/databases/$(database)/documents/calls/$(callId))
+          && (
+            get(/databases/$(database)/documents/calls/$(callId)).data.callerUid == request.auth.uid
+            || get(/databases/$(database)/documents/calls/$(callId)).data.calleeUid == request.auth.uid
+          );
+
+        allow list: if isSignedIn()
+          && (existing().callerUid == request.auth.uid || existing().calleeUid == request.auth.uid);
+
+        allow create: if isVerifiedUser()
+          && isValidId(callId)
+          && isValidId(candidateId)
+          && isValidIceCandidate(incoming())
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/calls/$(callId))
+          && get(/databases/$(database)/documents/calls/$(callId)).data.callerUid == incoming().callerUid
+          && get(/databases/$(database)/documents/calls/$(callId)).data.calleeUid == incoming().calleeUid;
+
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+  }
+}

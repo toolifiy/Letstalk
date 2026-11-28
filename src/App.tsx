@@ -1,6 +1,33 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  User as FirebaseUser,
+} from 'firebase/auth';
+import {
+  doc,
+  getDoc,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  collection,
+  query,
+  where,
+  onSnapshot,
+  writeBatch,
+  serverTimestamp,
+  Timestamp,
+} from 'firebase/firestore';
+import {
+  db,
+  auth,
+  googleProvider,
+  OperationType,
+  handleFirestoreError,
+} from './firebase';
+import {
   Phone,
   Video,
   Bell,
@@ -23,6 +50,7 @@ import {
   Sparkles,
   RefreshCw,
   PhoneIncoming,
+  PhoneOutgoing,
   User,
   Settings,
   UserPlus,
@@ -35,10 +63,23 @@ import {
   Search,
   AlertCircle,
   CheckCircle2,
+  CloudCheck,
+  Send,
+  Clock,
+  CheckCheck,
+  Info,
+  Smile,
+  Paperclip,
 } from 'lucide-react';
 
-type BottomTab = 'home' | 'contacts' | 'chat';
-type ActiveScreen = 'main' | 'incoming' | 'audio-call' | 'video-call' | 'settings';
+type BottomTab = 'home' | 'profile' | 'contacts' | 'chat';
+type ActiveScreen =
+  | 'main'
+  | 'add-contact'
+  | 'incoming'
+  | 'audio-call'
+  | 'video-call'
+  | 'settings';
 type NetworkQuality = 'excellent' | 'medium' | 'weak';
 
 interface ContactItem {
@@ -47,6 +88,62 @@ interface ContactItem {
   username: string;
   initial: string;
   avatarColor: string;
+}
+
+interface CallHistoryItem {
+  id: string;
+  contactName: string;
+  username: string;
+  initial: string;
+  avatarColor: string;
+  callType: 'audio' | 'video' | 'incoming';
+  timeLabel: string;
+}
+
+interface ChatMessage {
+  id: string;
+  sender: 'me' | 'them';
+  text: string;
+  time: string;
+  attachmentUrl?: string;
+  attachmentName?: string;
+  attachmentType?: 'image' | 'video' | 'file';
+}
+
+interface DirectoryUser {
+  username: string;
+  name: string;
+  avatarColor: string;
+}
+
+interface IncomingCallPayload {
+  callId: string;
+  callerUid: string;
+  callerUsername: string;
+  callerName: string;
+  calleeUid: string;
+  calleeUsername: string;
+  callType: 'audio' | 'video';
+  offerSdp: string;
+}
+
+const RTC_CONFIG: RTCConfiguration = {
+  iceServers: [
+    {
+      urls: [
+        'stun:stun.l.google.com:19302',
+        'stun:stun1.l.google.com:19302',
+        'stun:stun2.l.google.com:19302',
+      ],
+    },
+  ],
+  iceCandidatePoolSize: 10,
+};
+
+function formatCallDuration(totalSeconds: number): string {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 const AVATAR_COLORS = [
@@ -59,30 +156,47 @@ const AVATAR_COLORS = [
 
 const MY_USERNAME_STORAGE_KEY = 'letstalk_permanent_username_v1';
 const TAKEN_USERNAMES_REGISTRY_KEY = 'letstalk_taken_usernames_registry_v1';
+const CALL_HISTORY_STORAGE_KEY = 'letstalk_call_history_v1';
 
-// Pre-registered usernames in the global registry to demonstrate "Already Taken" validation
-const DEFAULT_TAKEN_USERNAMES = [
-  'rahul',
-  'imran',
-  'admin',
-  'letstalk',
-  'king',
-  'arjun',
-  'zoya',
-  'rohit',
+// Pre-registered directory users so searching @username shows rich results immediately
+const REGISTERED_DIRECTORY_USERS: DirectoryUser[] = [
+  { username: 'rahul', name: 'Rahul Sharma', avatarColor: 'bg-[#0066FF]' },
+  { username: 'imran', name: 'Imran Khan', avatarColor: 'bg-[#0284C7]' },
+  { username: 'arjun', name: 'Arjun Verma', avatarColor: 'bg-[#2563EB]' },
+  { username: 'zoya', name: 'Zoya Sheikh', avatarColor: 'bg-[#4F46E5]' },
+  { username: 'rohit', name: 'Rohit Yadav', avatarColor: 'bg-[#0D9488]' },
+  { username: 'aman_09', name: 'Aman Choudhary', avatarColor: 'bg-[#0066FF]' },
+  { username: 'kabir_hd', name: 'Kabir Malik', avatarColor: 'bg-[#0284C7]' },
+  { username: 'priya_ind', name: 'Priya Nair', avatarColor: 'bg-[#4F46E5]' },
+  { username: 'admin', name: 'LetsTalk Support', avatarColor: 'bg-[#2563EB]' },
+  { username: 'letstalk', name: 'LetsTalk Official', avatarColor: 'bg-[#0066FF]' },
+  { username: 'king', name: 'King Maker', avatarColor: 'bg-[#0D9488]' },
 ];
+
+const DEFAULT_TAKEN_USERNAMES = REGISTERED_DIRECTORY_USERS.map((u) => u.username);
 
 function sanitizeUsername(raw: string): string {
   return raw
     .toLowerCase()
     .replace(/^@+/, '')
-    .replace(/[^a-z0-9_.]/g, '')
+    .replace(/[^a-z0-9_]/g, '')
     .slice(0, 20);
 }
 
 function formatUsername(username: string): string {
   const clean = sanitizeUsername(username);
   return clean ? `@${clean}` : '@user';
+}
+
+function formatDisplayNameFromUsername(username: string): string {
+  const clean = sanitizeUsername(username);
+  const found = REGISTERED_DIRECTORY_USERS.find((u) => u.username === clean);
+  if (found) return found.name;
+  return clean
+    .split('_')
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ') || 'LetsTalk User';
 }
 
 function loadTakenUsernamesRegistry(): string[] {
@@ -123,6 +237,25 @@ function getOrIssueInitialUsername(): string {
   }
 }
 
+function loadCallHistory(): CallHistoryItem[] {
+  try {
+    const raw = localStorage.getItem(CALL_HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCallHistory(items: CallHistoryItem[]) {
+  try {
+    localStorage.setItem(CALL_HISTORY_STORAGE_KEY, JSON.stringify(items.slice(0, 30)));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function generateAvailableSuggestions(base: string, takenSet: Set<string>): string[] {
   const clean = sanitizeUsername(base) || 'user';
   const candidates = [
@@ -143,6 +276,46 @@ function generateAvailableSuggestions(base: string, takenSet: Set<string>): stri
     if (available.length >= 3) break;
   }
   return available;
+}
+
+class ErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; errorMessage: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, errorMessage: error.message || 'Unexpected application error' };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen bg-white text-[#111827] flex items-center justify-center p-4">
+          <div className="max-w-md w-full bg-white rounded-[28px] p-6 border border-rose-200 text-center space-y-4">
+            <div className="w-12 h-12 mx-auto rounded-full bg-rose-50 text-rose-600 flex items-center justify-center">
+              <AlertCircle className="w-6 h-6" />
+            </div>
+            <h2 className="text-lg font-extrabold text-[#111827]">Connection Issue</h2>
+            <p className="text-xs text-slate-600 break-words font-mono bg-slate-50 p-3 rounded-xl">
+              {this.state.errorMessage}
+            </p>
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false, errorMessage: '' })}
+              className="w-full min-h-[46px] rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white font-bold text-sm cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 function LetsTalkLogo({ size = 'md' }: { size?: 'md' | 'lg' }) {
@@ -232,24 +405,38 @@ function DynamicSignalBarsIcon({ quality }: { quality: NetworkQuality }) {
   );
 }
 
-export default function App() {
-  const [isSignedIn, setIsSignedIn] = useState(true);
-  const [userEmail] = useState('sameerchoudhary0963@gmail.com');
-  const [myName] = useState('Sameer Choudhary');
+function LetsTalkAppContent() {
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [isGoogleConnected, setIsGoogleConnected] = useState(false);
+  const [userEmail, setUserEmail] = useState('sameerchoudhary0963@gmail.com');
+  const [myName, setMyName] = useState('Sameer Choudhary');
+  const [userPhotoUrl, setUserPhotoUrl] = useState<string | null>(null);
+  const [profileCreatedAt, setProfileCreatedAt] = useState<Timestamp | null>(null);
 
   // Unique @username state & Global Taken Usernames Registry
   const [myUsername, setMyUsername] = useState<string>(() => getOrIssueInitialUsername());
   const [takenUsernames, setTakenUsernames] = useState<string[]>(() => loadTakenUsernamesRegistry());
+  const [cloudCheckingUsername, setCloudCheckingUsername] = useState(false);
+  const [cloudTakenMap, setCloudTakenMap] = useState<Record<string, boolean>>({});
+  const [isSavingToCloud, setIsSavingToCloud] = useState(false);
 
   // Claim / Check @username modal state
   const [showUsernameModal, setShowUsernameModal] = useState(false);
   const [usernameDraft, setUsernameDraft] = useState('');
   const [usernameSavedSuccess, setUsernameSavedSuccess] = useState(false);
 
+  // Navigation: Home | Profile | Contacts | Chat
   const [activeTab, setActiveTab] = useState<BottomTab>('home');
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>('main');
   const [networkQuality, setNetworkQuality] = useState<NetworkQuality>('excellent');
+
+  // Contacts & Call History state
   const [contacts, setContacts] = useState<ContactItem[]>([]);
+  const [callHistory, setCallHistory] = useState<CallHistoryItem[]>(() => loadCallHistory());
+  const [homeHistorySearchQuery, setHomeHistorySearchQuery] = useState('');
+
   const [selectedContact, setSelectedContact] = useState<ContactItem>({
     id: 'default',
     name: 'Direct Call',
@@ -258,19 +445,27 @@ export default function App() {
     avatarColor: 'bg-[#0066FF]',
   });
 
+  // Dedicated "Add Contact by @username Search" Screen State
+  const [addContactSearchQuery, setAddContactSearchQuery] = useState('');
+  const [customDisplayNameInput, setCustomDisplayNameInput] = useState('');
+  const [cloudSearchedUser, setCloudSearchedUser] = useState<DirectoryUser | null>(null);
+  const [isSearchingCloudUser, setIsSearchingCloudUser] = useState(false);
+  const [recentlyAddedUsername, setRecentlyAddedUsername] = useState<string | null>(null);
+
+  // Chat messages state keyed by contact @username
+  const [chatThreads, setChatThreads] = useState<Record<string, ChatMessage[]>>({});
+  const [activeChatContact, setActiveChatContact] = useState<ContactItem | null>(null);
+  const [chatInputText, setChatInputText] = useState('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   const [copiedUsername, setCopiedUsername] = useState(false);
   const [searchUsernameQuery, setSearchUsernameQuery] = useState('');
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
 
-  // Slide-up Bottom @username Search & Call Sheet state
+  // Slide-up Bottom @username Quick Call Sheet state
   const [isSearchSheetOpen, setIsSearchSheetOpen] = useState(false);
 
-  // Add contact modal UI state
-  const [showAddModal, setShowAddModal] = useState(false);
-  const [newContactName, setNewContactName] = useState('');
-  const [newContactUsername, setNewContactUsername] = useState('');
-
-  // In-call UI preview toggles
+  // In-call UI & WebRTC hardware toggles
   const [isMuted, setIsMuted] = useState(false);
   const [isSpeakerOn, setIsSpeakerOn] = useState(true);
   const [isLoudBoost, setIsLoudBoost] = useState(true);
@@ -278,9 +473,225 @@ export default function App() {
   const [isLowLight, setIsLowLight] = useState(false);
   const [isAudioOnly, setIsAudioOnly] = useState(false);
   const [isCameraOff, setIsCameraOff] = useState(false);
+  const [cameraFacingMode, setCameraFacingMode] = useState<'user' | 'environment'>('user');
 
-  // Shared Web Audio Context for subtle UI click feedback
+  // Real WebRTC & Live Call state
+  const [callStatus, setCallStatus] = useState<'idle' | 'ringing' | 'connected'>('idle');
+  const [callSeconds, setCallSeconds] = useState(0);
+  const [activeCallId, setActiveCallId] = useState<string | null>(null);
+  const [incomingCallPayload, setIncomingCallPayload] = useState<IncomingCallPayload | null>(null);
+  const [hasLocalVideoStream, setHasLocalVideoStream] = useState(false);
+  const [hasRemoteVideoStream, setHasRemoteVideoStream] = useState(false);
+  const [micWaveBars, setMicWaveBars] = useState<number[]>([
+    35, 65, 90, 55, 100, 75, 45, 85, 95, 60, 40, 70,
+  ]);
+  const [mediaNotice, setMediaNotice] = useState<string | null>(null);
+
+  // Shared Web Audio & WebRTC Media Refs
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
+  const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
+  const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+  const callDocUnsubRef = useRef<(() => void) | null>(null);
+  const candidatesUnsubRef = useRef<(() => void) | null>(null);
+  const micAnalyserTimerRef = useRef<number | null>(null);
+  const remoteGainNodeRef = useRef<GainNode | null>(null);
+
+  // 1. Listen to Firebase Auth state & load user's cloud @username profile + contacts
+  useEffect(() => {
+    const unsubscribeAuth = onAuthStateChanged(auth, async (user) => {
+      setFirebaseUser(user);
+      if (user) {
+        setIsGoogleConnected(true);
+        setAuthError(null);
+        if (user.email) setUserEmail(user.email);
+        if (user.displayName) setMyName(user.displayName);
+        setUserPhotoUrl(user.photoURL || null);
+
+        const userDocPath = `users/${user.uid}`;
+        try {
+          const userSnap = await getDoc(doc(db, 'users', user.uid));
+          if (userSnap.exists()) {
+            const data = userSnap.data();
+            if (data.username) {
+              const clean = sanitizeUsername(data.username);
+              setMyUsername(clean);
+              localStorage.setItem(MY_USERNAME_STORAGE_KEY, clean);
+            }
+            if (data.displayName) {
+              setMyName(data.displayName);
+            }
+            if (data.createdAt) {
+              setProfileCreatedAt(data.createdAt as Timestamp);
+            }
+          } else {
+            const emailPrefix = user.email ? sanitizeUsername(user.email.split('@')[0]) : '';
+            const baseCandidate =
+              emailPrefix.length >= 3 ? emailPrefix : sanitizeUsername(getOrIssueInitialUsername());
+            const claimSnap = await getDoc(doc(db, 'usernames', baseCandidate));
+            const chosenUsername =
+              !claimSnap.exists() || claimSnap.data()?.uid === user.uid
+                ? baseCandidate
+                : sanitizeUsername(`${baseCandidate.slice(0, 15)}_${user.uid.slice(0, 4)}`);
+
+            const batch = writeBatch(db);
+            const displayName = (
+              user.displayName ||
+              (user.email ? user.email.split('@')[0] : 'Sameer Choudhary')
+            ).slice(0, 60);
+            batch.set(doc(db, 'usernames', chosenUsername), {
+              uid: user.uid,
+              username: chosenUsername,
+              displayName,
+              createdAt: serverTimestamp(),
+            });
+            batch.set(doc(db, 'users', user.uid), {
+              uid: user.uid,
+              username: chosenUsername,
+              displayName,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            await batch.commit();
+            setMyUsername(chosenUsername);
+            localStorage.setItem(MY_USERNAME_STORAGE_KEY, chosenUsername);
+            const updatedSnap = await getDoc(doc(db, 'users', user.uid));
+            if (updatedSnap.exists() && updatedSnap.data().createdAt) {
+              setProfileCreatedAt(updatedSnap.data().createdAt as Timestamp);
+            }
+          }
+        } catch (err) {
+          handleFirestoreError(err, OperationType.GET, userDocPath);
+        }
+      } else {
+        setIsGoogleConnected(false);
+        setUserPhotoUrl(null);
+      }
+    });
+
+    return () => unsubscribeAuth();
+  }, []);
+
+  // 2. Real-time Firestore listener for /users/{uid}/contacts
+  useEffect(() => {
+    if (!firebaseUser) return;
+    const contactsPath = `users/${firebaseUser.uid}/contacts`;
+    const contactsQuery = query(
+      collection(db, 'users', firebaseUser.uid, 'contacts'),
+      where('ownerId', '==', firebaseUser.uid)
+    );
+
+    const unsubscribeContacts = onSnapshot(
+      contactsQuery,
+      (snapshot) => {
+        const loaded: ContactItem[] = snapshot.docs.map((docSnap) => {
+          const d = docSnap.data();
+          const name = String(d.name || 'Contact');
+          return {
+            id: docSnap.id,
+            name,
+            username: sanitizeUsername(String(d.username || docSnap.id)),
+            initial: name.charAt(0).toUpperCase() || 'U',
+            avatarColor: String(d.avatarColor || 'bg-[#0066FF]'),
+          };
+        });
+        setContacts(loaded);
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.LIST, contactsPath);
+      }
+    );
+
+    return () => unsubscribeContacts();
+  }, [firebaseUser]);
+
+  // 3. Live Cloud check on `/usernames/{cleanDraft}` whenever typing in the Claim Modal
+  const cleanDraft = sanitizeUsername(usernameDraft);
+
+  useEffect(() => {
+    if (!showUsernameModal || cleanDraft.length < 3) return;
+    if (!firebaseUser) return;
+
+    let cancelled = false;
+    setCloudCheckingUsername(true);
+
+    const timer = setTimeout(async () => {
+      try {
+        const snap = await getDoc(doc(db, 'usernames', cleanDraft));
+        if (cancelled) return;
+        const existsOtherOwner = snap.exists() && snap.data()?.uid !== firebaseUser.uid;
+        setCloudTakenMap((prev) => ({
+          ...prev,
+          [cleanDraft]: existsOtherOwner,
+        }));
+        if (existsOtherOwner) {
+          setTakenUsernames((prev) => {
+            if (prev.includes(cleanDraft)) return prev;
+            const next = [...prev, cleanDraft];
+            saveTakenUsernamesRegistry(next);
+            return next;
+          });
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, `usernames/${cleanDraft}`);
+      } finally {
+        if (!cancelled) {
+          setCloudCheckingUsername(false);
+        }
+      }
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [cleanDraft, showUsernameModal, firebaseUser]);
+
+  // 4. Live search lookup in Cloud `/usernames/{cleanAddQuery}` when searching in the Add Contact Interface
+  const cleanAddQuery = sanitizeUsername(addContactSearchQuery);
+
+  useEffect(() => {
+    if (activeScreen !== 'add-contact' || cleanAddQuery.length < 3) {
+      setCloudSearchedUser(null);
+      setIsSearchingCloudUser(false);
+      return;
+    }
+    if (!firebaseUser) return;
+
+    let cancelled = false;
+    setIsSearchingCloudUser(true);
+
+    const timer = setTimeout(async () => {
+      try {
+        const snap = await getDoc(doc(db, 'usernames', cleanAddQuery));
+        if (cancelled) return;
+        if (snap.exists()) {
+          const data = snap.data();
+          setCloudSearchedUser({
+            username: cleanAddQuery,
+            name: String(data.displayName || formatDisplayNameFromUsername(cleanAddQuery)),
+            avatarColor: 'bg-[#0066FF]',
+          });
+        } else {
+          setCloudSearchedUser(null);
+        }
+      } catch {
+        setCloudSearchedUser(null);
+      } finally {
+        if (!cancelled) {
+          setIsSearchingCloudUser(false);
+        }
+      }
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [cleanAddQuery, activeScreen, firebaseUser]);
 
   // Monitor real browser network connection quality + allow click-to-cycle preview
   useEffect(() => {
@@ -364,6 +775,66 @@ export default function App() {
     }
   };
 
+  const recordCallHistoryEntry = (
+    contact: ContactItem,
+    callType: 'audio' | 'video' | 'incoming'
+  ) => {
+    const now = new Date();
+    const timeLabel = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const entry: CallHistoryItem = {
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      contactName: contact.name,
+      username: sanitizeUsername(contact.username),
+      initial: contact.initial || contact.name.charAt(0).toUpperCase() || 'U',
+      avatarColor: contact.avatarColor || 'bg-[#0066FF]',
+      callType,
+      timeLabel,
+    };
+    setCallHistory((prev) => {
+      const updated = [entry, ...prev].slice(0, 30);
+      saveCallHistory(updated);
+      return updated;
+    });
+  };
+
+  const handleGoogleSignIn = async () => {
+    setAuthError(null);
+    setIsSigningIn(true);
+    try {
+      const res = await signInWithPopup(auth, googleProvider);
+      if (res.user) {
+        setIsGoogleConnected(true);
+        if (res.user.email) setUserEmail(res.user.email);
+        if (res.user.displayName) setMyName(res.user.displayName);
+        setUserPhotoUrl(res.user.photoURL || null);
+      }
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-closed-by-user') {
+        setAuthError('Google login window was closed. Tap again to connect your Gmail.');
+      } else if (code === 'auth/popup-blocked') {
+        setAuthError('Popup was blocked by browser. Please allow popups for LetsTalk.');
+      } else {
+        setAuthError(
+          err instanceof Error ? err.message : 'Unable to connect Google account right now.'
+        );
+      }
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await signOut(auth);
+    } catch {
+      // Ignore sign-out errors
+    }
+    setFirebaseUser(null);
+    setIsGoogleConnected(false);
+    setUserPhotoUrl(null);
+  };
+
   const handleCopyUsername = () => {
     try {
       navigator.clipboard?.writeText(formatUsername(myUsername));
@@ -381,37 +852,100 @@ export default function App() {
   };
 
   // Live @username availability evaluation
-  const cleanDraft = sanitizeUsername(usernameDraft);
   const takenSet = new Set<string>(
     [...takenUsernames, ...contacts.map((c) => sanitizeUsername(c.username))].filter(Boolean)
   );
   const isSameAsCurrent = cleanDraft === myUsername;
   const isDraftTooShort = cleanDraft.length > 0 && cleanDraft.length < 3;
-  const isDraftTaken = cleanDraft.length >= 3 && !isSameAsCurrent && takenSet.has(cleanDraft);
-  const isDraftAvailable = cleanDraft.length >= 3 && (isSameAsCurrent || !takenSet.has(cleanDraft));
+  const isDraftTaken =
+    cleanDraft.length >= 3 &&
+    !isSameAsCurrent &&
+    (takenSet.has(cleanDraft) || cloudTakenMap[cleanDraft] === true);
+  const isDraftAvailable =
+    cleanDraft.length >= 3 &&
+    !cloudCheckingUsername &&
+    (isSameAsCurrent || (!takenSet.has(cleanDraft) && !cloudTakenMap[cleanDraft]));
   const usernameSuggestions = isDraftTaken
     ? generateAvailableSuggestions(cleanDraft, takenSet)
     : [];
 
-  const handleClaimUsername = (e: React.FormEvent) => {
+  const handleClaimUsername = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isDraftAvailable || cleanDraft.length < 3) return;
+    if (!isDraftAvailable || cleanDraft.length < 3 || isSavingToCloud) return;
 
     playTapSound(852, 1477);
-    const updatedRegistry = Array.from(new Set([...takenUsernames, cleanDraft]));
-    setTakenUsernames(updatedRegistry);
-    saveTakenUsernamesRegistry(updatedRegistry);
-    setMyUsername(cleanDraft);
+    setIsSavingToCloud(true);
+
     try {
-      localStorage.setItem(MY_USERNAME_STORAGE_KEY, cleanDraft);
-    } catch {
-      // Ignore storage errors
+      if (firebaseUser && cleanDraft !== myUsername) {
+        const checkSnap = await getDoc(doc(db, 'usernames', cleanDraft));
+        if (checkSnap.exists() && checkSnap.data()?.uid !== firebaseUser.uid) {
+          setCloudTakenMap((prev) => ({ ...prev, [cleanDraft]: true }));
+          const nextTaken = Array.from(new Set([...takenUsernames, cleanDraft]));
+          setTakenUsernames(nextTaken);
+          saveTakenUsernamesRegistry(nextTaken);
+          setIsSavingToCloud(false);
+          return;
+        }
+
+        const batch = writeBatch(db);
+        const oldUsername = sanitizeUsername(myUsername);
+        const displayName = (myName || 'Sameer Choudhary').slice(0, 60);
+
+        batch.set(doc(db, 'usernames', cleanDraft), {
+          uid: firebaseUser.uid,
+          username: cleanDraft,
+          displayName,
+          createdAt: serverTimestamp(),
+        });
+
+        if (oldUsername && oldUsername !== cleanDraft) {
+          const oldSnap = await getDoc(doc(db, 'usernames', oldUsername));
+          if (oldSnap.exists() && oldSnap.data()?.uid === firebaseUser.uid) {
+            batch.delete(doc(db, 'usernames', oldUsername));
+          }
+        }
+
+        if (profileCreatedAt) {
+          batch.update(doc(db, 'users', firebaseUser.uid), {
+            username: cleanDraft,
+            displayName,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(doc(db, 'users', firebaseUser.uid), {
+            uid: firebaseUser.uid,
+            username: cleanDraft,
+            displayName,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        await batch.commit();
+      }
+
+      const updatedRegistry = Array.from(
+        new Set([...takenUsernames.filter((u) => u !== myUsername), cleanDraft])
+      );
+      setTakenUsernames(updatedRegistry);
+      saveTakenUsernamesRegistry(updatedRegistry);
+      setMyUsername(cleanDraft);
+      try {
+        localStorage.setItem(MY_USERNAME_STORAGE_KEY, cleanDraft);
+      } catch {
+        // Ignore storage errors
+      }
+      setUsernameSavedSuccess(true);
+      setTimeout(() => {
+        setUsernameSavedSuccess(false);
+        setShowUsernameModal(false);
+      }, 900);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `usernames/${cleanDraft}`);
+    } finally {
+      setIsSavingToCloud(false);
     }
-    setUsernameSavedSuccess(true);
-    setTimeout(() => {
-      setUsernameSavedSuccess(false);
-      setShowUsernameModal(false);
-    }, 900);
   };
 
   const openClaimUsernameModal = () => {
@@ -420,114 +954,907 @@ export default function App() {
     setShowUsernameModal(true);
   };
 
+  const openAddContactSearchScreen = () => {
+    playTapSound();
+    setAddContactSearchQuery('');
+    setCustomDisplayNameInput('');
+    setRecentlyAddedUsername(null);
+    setActiveScreen('add-contact');
+  };
+
+  // Cleanup all active WebRTC streams, peer connections, and signaling listeners
+  const cleanupCallResources = () => {
+    if (callDocUnsubRef.current) {
+      callDocUnsubRef.current();
+      callDocUnsubRef.current = null;
+    }
+    if (candidatesUnsubRef.current) {
+      candidatesUnsubRef.current();
+      candidatesUnsubRef.current = null;
+    }
+    if (micAnalyserTimerRef.current) {
+      window.clearInterval(micAnalyserTimerRef.current);
+      micAnalyserTimerRef.current = null;
+    }
+    if (peerConnectionRef.current) {
+      try {
+        peerConnectionRef.current.onicecandidate = null;
+        peerConnectionRef.current.ontrack = null;
+        peerConnectionRef.current.close();
+      } catch {
+        // Ignore close errors
+      }
+      peerConnectionRef.current = null;
+    }
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // Ignore stop errors
+        }
+      });
+      localStreamRef.current = null;
+    }
+    if (remoteStreamRef.current) {
+      remoteStreamRef.current.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // Ignore stop errors
+        }
+      });
+      remoteStreamRef.current = null;
+    }
+    if (localVideoRef.current) {
+      localVideoRef.current.srcObject = null;
+    }
+    if (remoteVideoRef.current) {
+      remoteVideoRef.current.srcObject = null;
+    }
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.srcObject = null;
+    }
+    setHasLocalVideoStream(false);
+    setHasRemoteVideoStream(false);
+    setCallStatus('idle');
+    setCallSeconds(0);
+    setActiveCallId(null);
+    setMediaNotice(null);
+  };
+
+  // Attach local & remote MediaStreams to video/audio DOM elements whenever screen or stream changes
+  useEffect(() => {
+    if (localVideoRef.current && localStreamRef.current) {
+      localVideoRef.current.srcObject = localStreamRef.current;
+    }
+    if (remoteVideoRef.current && remoteStreamRef.current) {
+      remoteVideoRef.current.srcObject = remoteStreamRef.current;
+    }
+    if (remoteAudioRef.current && remoteStreamRef.current) {
+      remoteAudioRef.current.srcObject = remoteStreamRef.current;
+      remoteAudioRef.current.muted = !isSpeakerOn;
+    }
+  }, [activeScreen, hasLocalVideoStream, hasRemoteVideoStream, isSpeakerOn]);
+
+  // Adjust Web Audio 200% Loud Volume Boost dynamically
+  useEffect(() => {
+    if (remoteGainNodeRef.current && audioCtxRef.current) {
+      remoteGainNodeRef.current.gain.setTargetAtTime(
+        isLoudBoost ? 2.2 : 1.0,
+        audioCtxRef.current.currentTime,
+        0.05
+      );
+    }
+  }, [isLoudBoost]);
+
+  // Live Call Timer when call is active
+  useEffect(() => {
+    if (activeScreen !== 'audio-call' && activeScreen !== 'video-call') return;
+    const timer = window.setInterval(() => {
+      setCallSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeScreen, callStatus]);
+
+  // Listen for real-time incoming WebRTC calls addressed to firebaseUser.uid
+  useEffect(() => {
+    if (!firebaseUser) return;
+    const incomingCallsQuery = query(
+      collection(db, 'calls'),
+      where('calleeUid', '==', firebaseUser.uid)
+    );
+
+    const unsub = onSnapshot(
+      incomingCallsQuery,
+      (snap) => {
+        snap.docChanges().forEach((change) => {
+          if (change.type === 'added' || change.type === 'modified') {
+            const data = change.doc.data();
+            if (
+              data.status === 'ringing' &&
+              data.offerSdp &&
+              activeCallId !== change.doc.id
+            ) {
+              const callerContact: ContactItem = {
+                id: data.callerUsername || change.doc.id,
+                name: data.callerName || formatDisplayNameFromUsername(data.callerUsername || 'user'),
+                username: sanitizeUsername(data.callerUsername || 'user'),
+                initial: (data.callerName || 'U').charAt(0).toUpperCase(),
+                avatarColor: 'bg-[#0066FF]',
+              };
+              setIncomingCallPayload({
+                callId: change.doc.id,
+                callerUid: data.callerUid,
+                callerUsername: sanitizeUsername(data.callerUsername || 'user'),
+                callerName: callerContact.name,
+                calleeUid: data.calleeUid,
+                calleeUsername: sanitizeUsername(data.calleeUsername || myUsername),
+                callType: data.callType === 'video' ? 'video' : 'audio',
+                offerSdp: data.offerSdp,
+              });
+              setSelectedContact(callerContact);
+              recordCallHistoryEntry(callerContact, 'incoming');
+              playTapSound(770, 1477);
+              setActiveScreen('incoming');
+            }
+          }
+        });
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.LIST, 'calls');
+      }
+    );
+
+    return () => unsub();
+  }, [firebaseUser, activeCallId, myUsername]);
+
+  // Acquire real microphone (and camera for video calls) and start real-time mic waveform analyser
+  const acquireMediaStream = async (
+    mode: 'audio' | 'video',
+    facing: 'user' | 'environment' = cameraFacingMode
+  ): Promise<MediaStream | null> => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setMediaNotice('Live microphone/camera API is ready on HTTPS devices.');
+      return null;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: isNoiseCut,
+          autoGainControl: true,
+        },
+        video:
+          mode === 'video'
+            ? {
+                facingMode: facing,
+                width: { ideal: 1280 },
+                height: { ideal: 720 },
+              }
+            : false,
+      });
+
+      localStreamRef.current = stream;
+      const hasVid = stream.getVideoTracks().length > 0;
+      setHasLocalVideoStream(hasVid);
+      setIsMuted(false);
+      setIsCameraOff(false);
+      setMediaNotice(null);
+
+      // Attach live microphone level analyser for the Audio Call waveform
+      try {
+        const AudioContextClass =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioContextClass && stream.getAudioTracks().length > 0) {
+          if (!audioCtxRef.current) {
+            audioCtxRef.current = new AudioContextClass();
+          }
+          const ctx = audioCtxRef.current;
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 32;
+          source.connect(analyser);
+          const dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+          if (micAnalyserTimerRef.current) {
+            window.clearInterval(micAnalyserTimerRef.current);
+          }
+          micAnalyserTimerRef.current = window.setInterval(() => {
+            analyser.getByteFrequencyData(dataArray);
+            const bars = Array.from({ length: 12 }, (_, idx) => {
+              const val = dataArray[idx % dataArray.length] || 0;
+              return Math.max(22, Math.min(100, Math.round((val / 255) * 100) + 20));
+            });
+            setMicWaveBars(bars);
+          }, 120);
+        }
+      } catch {
+        // Ignore audio analyser errors
+      }
+
+      return stream;
+    } catch {
+      // If video fails (e.g., no camera attached), fallback gracefully to audio-only
+      if (mode === 'video') {
+        try {
+          const audioOnlyStream = await navigator.mediaDevices.getUserMedia({
+            audio: true,
+            video: false,
+          });
+          localStreamRef.current = audioOnlyStream;
+          setHasLocalVideoStream(false);
+          setMediaNotice('Camera unavailable — connected with HD Microphone audio.');
+          return audioOnlyStream;
+        } catch {
+          // Fallback if mic permission denied
+        }
+      }
+      setMediaNotice('Microphone/Camera permission blocked by browser — call active in preview mode.');
+      return null;
+    }
+  };
+
+  // Setup WebRTC PeerConnection and remote track handling + 200% Web Audio Gain boost
+  const createWebRTCPeerConnection = (
+    callId: string,
+    callerUid: string,
+    calleeUid: string,
+    localStream: MediaStream | null
+  ): RTCPeerConnection => {
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+    peerConnectionRef.current = pc;
+
+    const remoteMedia = new MediaStream();
+    remoteStreamRef.current = remoteMedia;
+
+    if (localStream) {
+      localStream.getTracks().forEach((track) => {
+        pc.addTrack(track, localStream);
+      });
+    }
+
+    pc.ontrack = (event) => {
+      event.streams[0]?.getTracks().forEach((track) => {
+        remoteMedia.addTrack(track);
+      });
+      if (remoteMedia.getVideoTracks().length > 0) {
+        setHasRemoteVideoStream(true);
+      }
+      if (remoteVideoRef.current) {
+        remoteVideoRef.current.srcObject = remoteMedia;
+      }
+      if (remoteAudioRef.current) {
+        remoteAudioRef.current.srcObject = remoteMedia;
+      }
+
+      // Wire Web Audio API 200% Loud Volume Boost on remote audio stream
+      try {
+        const AudioContextClass =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioContextClass && remoteMedia.getAudioTracks().length > 0) {
+          if (!audioCtxRef.current) {
+            audioCtxRef.current = new AudioContextClass();
+          }
+          const ctx = audioCtxRef.current;
+          const remoteSource = ctx.createMediaStreamSource(remoteMedia);
+          const highpass = ctx.createBiquadFilter();
+          highpass.type = 'highpass';
+          highpass.frequency.value = 110;
+          const gainNode = ctx.createGain();
+          gainNode.gain.value = isLoudBoost ? 2.2 : 1.0;
+          remoteGainNodeRef.current = gainNode;
+          remoteSource.connect(highpass);
+          highpass.connect(gainNode);
+          gainNode.connect(ctx.destination);
+        }
+      } catch {
+        // Ignore audio boost routing error
+      }
+    };
+
+    if (firebaseUser) {
+      pc.onicecandidate = async (event) => {
+        if (event.candidate && firebaseUser) {
+          const candId = `cand_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          const candPath = `calls/${callId}/candidates/${candId}`;
+          try {
+            await setDoc(doc(db, 'calls', callId, 'candidates', candId), {
+              callerUid,
+              calleeUid,
+              senderUid: firebaseUser.uid,
+              candidate: event.candidate.candidate,
+              sdpMid: event.candidate.sdpMid || '',
+              sdpMLineIndex: event.candidate.sdpMLineIndex ?? 0,
+              createdAt: serverTimestamp(),
+            });
+          } catch (err) {
+            handleFirestoreError(err, OperationType.CREATE, candPath);
+          }
+        }
+      };
+    }
+
+    return pc;
+  };
+
+  // Start an outgoing Audio or Video Call (with real WebRTC + Firestore signaling when calling a cloud @username)
+  const initiateWebRTCCall = async (target: ContactItem, mode: 'audio' | 'video') => {
+    cleanupCallResources();
+    playTapSound(697, 1336);
+    setSelectedContact(target);
+    recordCallHistoryEntry(target, mode);
+    setCallStatus('ringing');
+    setCallSeconds(0);
+    setActiveScreen(mode === 'video' ? 'video-call' : 'audio-call');
+
+    const localStream = await acquireMediaStream(mode);
+
+    // If user is authenticated with Google, check if callee @username is registered in Firestore for real P2P WebRTC signaling
+    const targetUsername = sanitizeUsername(target.username);
+    if (firebaseUser && targetUsername.length >= 3) {
+      try {
+        const calleeSnap = await getDoc(doc(db, 'usernames', targetUsername));
+        const calleeUid = calleeSnap.exists() ? (calleeSnap.data()?.uid as string) : null;
+
+        if (calleeUid && calleeUid !== firebaseUser.uid) {
+          const callId = `call_${Date.now()}_${firebaseUser.uid.slice(0, 6)}`;
+          setActiveCallId(callId);
+
+          const pc = createWebRTCPeerConnection(
+            callId,
+            firebaseUser.uid,
+            calleeUid,
+            localStream
+          );
+
+          const offer = await pc.createOffer({
+            offerToReceiveAudio: true,
+            offerToReceiveVideo: mode === 'video',
+          });
+          await pc.setLocalDescription(offer);
+
+          const callPath = `calls/${callId}`;
+          await setDoc(doc(db, 'calls', callId), {
+            callerUid: firebaseUser.uid,
+            callerUsername: sanitizeUsername(myUsername),
+            callerName: (myName || 'Sameer Choudhary').slice(0, 60),
+            calleeUid,
+            calleeUsername: targetUsername,
+            callType: mode,
+            status: 'ringing',
+            offerSdp: offer.sdp || '',
+            answerSdp: '',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+
+          // Listen for Callee's SDP Answer or call status updates
+          callDocUnsubRef.current = onSnapshot(
+            doc(db, 'calls', callId),
+            async (snap) => {
+              if (!snap.exists()) return;
+              const data = snap.data();
+              if (
+                data.status === 'connected' &&
+                data.answerSdp &&
+                pc.signalingState !== 'stable'
+              ) {
+                try {
+                  await pc.setRemoteDescription(
+                    new RTCSessionDescription({ type: 'answer', sdp: data.answerSdp })
+                  );
+                  setCallStatus('connected');
+                } catch {
+                  // Ignore duplicate remote description
+                }
+              } else if (data.status === 'ended' || data.status === 'declined') {
+                cleanupCallResources();
+                setActiveScreen('main');
+              }
+            },
+            (err) => {
+              handleFirestoreError(err, OperationType.GET, callPath);
+            }
+          );
+
+          // Listen for Callee's ICE candidates
+          const candsQuery = query(
+            collection(db, 'calls', callId, 'candidates'),
+            where('callerUid', '==', firebaseUser.uid)
+          );
+          candidatesUnsubRef.current = onSnapshot(candsQuery, (snap) => {
+            snap.docChanges().forEach((change) => {
+              if (change.type === 'added') {
+                const cData = change.doc.data();
+                if (cData.senderUid !== firebaseUser.uid && cData.candidate) {
+                  pc.addIceCandidate(
+                    new RTCIceCandidate({
+                      candidate: cData.candidate,
+                      sdpMid: cData.sdpMid || null,
+                      sdpMLineIndex: cData.sdpMLineIndex ?? 0,
+                    })
+                  ).catch(() => {});
+                }
+              }
+            });
+          });
+
+          return;
+        }
+      } catch {
+        // Fallback to instant connected mode if offline or demo contact
+      }
+    }
+
+    // For local contacts or single-device testing, transition from Ringing to Connected after 1.2s
+    window.setTimeout(() => {
+      setCallStatus('connected');
+    }, 1200);
+  };
+
+  // Answer an incoming call (handles both real Firestore WebRTC calls and simulated incoming calls)
+  const answerIncomingCall = async () => {
+    playTapSound(770, 1477);
+    if (!incomingCallPayload || !firebaseUser) {
+      startAudioCall(selectedContact);
+      return;
+    }
+
+    const payload = incomingCallPayload;
+    setIncomingCallPayload(null);
+    cleanupCallResources();
+    setActiveCallId(payload.callId);
+    setCallStatus('connected');
+    setCallSeconds(0);
+    setActiveScreen(payload.callType === 'video' ? 'video-call' : 'audio-call');
+
+    const localStream = await acquireMediaStream(payload.callType);
+    const pc = createWebRTCPeerConnection(
+      payload.callId,
+      payload.callerUid,
+      payload.calleeUid,
+      localStream
+    );
+
+    try {
+      await pc.setRemoteDescription(
+        new RTCSessionDescription({ type: 'offer', sdp: payload.offerSdp })
+      );
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+
+      await updateDoc(doc(db, 'calls', payload.callId), {
+        status: 'connected',
+        answerSdp: answer.sdp || '',
+        updatedAt: serverTimestamp(),
+      });
+
+      // Listen for call termination by caller
+      callDocUnsubRef.current = onSnapshot(doc(db, 'calls', payload.callId), (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data();
+        if (data.status === 'ended' || data.status === 'declined') {
+          cleanupCallResources();
+          setActiveScreen('main');
+        }
+      });
+
+      // Listen for Caller's ICE candidates
+      const candsQuery = query(
+        collection(db, 'calls', payload.callId, 'candidates'),
+        where('calleeUid', '==', firebaseUser.uid)
+      );
+      candidatesUnsubRef.current = onSnapshot(candsQuery, (snap) => {
+        snap.docChanges().forEach((change) => {
+          if (change.type === 'added') {
+            const cData = change.doc.data();
+            if (cData.senderUid !== firebaseUser.uid && cData.candidate) {
+              pc.addIceCandidate(
+                new RTCIceCandidate({
+                  candidate: cData.candidate,
+                  sdpMid: cData.sdpMid || null,
+                  sdpMLineIndex: cData.sdpMLineIndex ?? 0,
+                })
+              ).catch(() => {});
+            }
+          }
+        });
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `calls/${payload.callId}`);
+    }
+  };
+
+  // Decline an incoming call
+  const declineIncomingCall = async () => {
+    playTapSound();
+    if (incomingCallPayload && firebaseUser) {
+      const callId = incomingCallPayload.callId;
+      setIncomingCallPayload(null);
+      try {
+        await updateDoc(doc(db, 'calls', callId), {
+          status: 'declined',
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Ignore decline update error
+      }
+    }
+    cleanupCallResources();
+    setActiveScreen('main');
+  };
+
+  // End an active audio or video call
+  const endActiveCall = async () => {
+    playTapSound();
+    const callIdToClose = activeCallId;
+    cleanupCallResources();
+    setActiveScreen('main');
+    if (callIdToClose && firebaseUser) {
+      try {
+        await updateDoc(doc(db, 'calls', callIdToClose), {
+          status: 'ended',
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Ignore end update error
+      }
+    }
+  };
+
+  // Real Hardware Microphone Mute Toggle
+  const toggleMuteCall = () => {
+    playTapSound();
+    const nextMuted = !isMuted;
+    setIsMuted(nextMuted);
+    if (localStreamRef.current) {
+      localStreamRef.current.getAudioTracks().forEach((track) => {
+        track.enabled = !nextMuted;
+      });
+    }
+  };
+
+  // Real Hardware Camera On/Off Toggle
+  const toggleCameraCall = () => {
+    playTapSound();
+    const nextCameraOff = !isCameraOff;
+    setIsCameraOff(nextCameraOff);
+    if (localStreamRef.current) {
+      localStreamRef.current.getVideoTracks().forEach((track) => {
+        track.enabled = !nextCameraOff;
+      });
+    }
+  };
+
+  // Real Front / Back Camera Flip during Video Call
+  const flipCameraCall = async () => {
+    playTapSound();
+    const nextFacing = cameraFacingMode === 'user' ? 'environment' : 'user';
+    setCameraFacingMode(nextFacing);
+    if (!navigator.mediaDevices?.getUserMedia) return;
+
+    try {
+      const newStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: nextFacing, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      });
+      const newVideoTrack = newStream.getVideoTracks()[0];
+      if (newVideoTrack && localStreamRef.current) {
+        const oldVideoTracks = localStreamRef.current.getVideoTracks();
+        oldVideoTracks.forEach((t) => {
+          localStreamRef.current?.removeTrack(t);
+          t.stop();
+        });
+        localStreamRef.current.addTrack(newVideoTrack);
+        if (localVideoRef.current) {
+          localVideoRef.current.srcObject = localStreamRef.current;
+        }
+        if (peerConnectionRef.current) {
+          const videoSender = peerConnectionRef.current
+            .getSenders()
+            .find((s) => s.track?.kind === 'video');
+          if (videoSender) {
+            await videoSender.replaceTrack(newVideoTrack);
+          }
+        }
+      }
+    } catch {
+      // Keep current camera if device only has one camera
+    }
+  };
+
   const startAudioCall = (contact?: ContactItem) => {
     setOpenMenuId(null);
     setIsSearchSheetOpen(false);
     const cleanQuery = sanitizeUsername(searchUsernameQuery);
+    let target: ContactItem;
+
     if (contact) {
-      setSelectedContact(contact);
+      target = contact;
     } else if (cleanQuery) {
       const existingContact = contacts.find((c) => sanitizeUsername(c.username) === cleanQuery);
-      setSelectedContact(
-        existingContact || {
-          id: 'searched',
-          name: formatUsername(cleanQuery),
-          username: cleanQuery,
-          initial: cleanQuery.charAt(0).toUpperCase(),
-          avatarColor: 'bg-[#0284C7]',
-        }
-      );
+      target = existingContact || {
+        id: cleanQuery,
+        name: formatDisplayNameFromUsername(cleanQuery),
+        username: cleanQuery,
+        initial: cleanQuery.charAt(0).toUpperCase(),
+        avatarColor: 'bg-[#0284C7]',
+      };
     } else if (contacts.length > 0) {
-      setSelectedContact(contacts[0]);
+      target = contacts[0];
     } else {
-      setSelectedContact({
+      target = {
         id: 'direct',
         name: 'Audio Call',
         username: myUsername,
         initial: 'A',
         avatarColor: 'bg-[#0066FF]',
-      });
+      };
     }
-    setActiveScreen('audio-call');
+
+    void initiateWebRTCCall(target, 'audio');
   };
 
   const startVideoCall = (contact?: ContactItem) => {
     setOpenMenuId(null);
     setIsSearchSheetOpen(false);
     const cleanQuery = sanitizeUsername(searchUsernameQuery);
+    let target: ContactItem;
+
     if (contact) {
-      setSelectedContact(contact);
+      target = contact;
     } else if (cleanQuery) {
       const existingContact = contacts.find((c) => sanitizeUsername(c.username) === cleanQuery);
-      setSelectedContact(
-        existingContact || {
-          id: 'searched',
-          name: formatUsername(cleanQuery),
-          username: cleanQuery,
-          initial: cleanQuery.charAt(0).toUpperCase(),
-          avatarColor: 'bg-[#0066FF]',
-        }
-      );
+      target = existingContact || {
+        id: cleanQuery,
+        name: formatDisplayNameFromUsername(cleanQuery),
+        username: cleanQuery,
+        initial: cleanQuery.charAt(0).toUpperCase(),
+        avatarColor: 'bg-[#0066FF]',
+      };
     } else if (contacts.length > 0) {
-      setSelectedContact(contacts[0]);
+      target = contacts[0];
     } else {
-      setSelectedContact({
+      target = {
         id: 'direct',
         name: 'Video Call',
         username: myUsername,
         initial: 'V',
         avatarColor: 'bg-[#0055D4]',
-      });
+      };
     }
-    setActiveScreen('video-call');
+
+    void initiateWebRTCCall(target, 'video');
+  };
+
+  const openChatWithContact = (contact: ContactItem) => {
+    playTapSound();
+    setOpenMenuId(null);
+    setIsSearchSheetOpen(false);
+    setActiveChatContact(contact);
+    setSelectedContact(contact);
+    setActiveScreen('main');
+    setActiveTab('chat');
+  };
+
+  const currentChatPartner: ContactItem = activeChatContact ||
+    contacts[0] ||
+    (callHistory[0]
+      ? {
+          id: callHistory[0].username,
+          name: callHistory[0].contactName,
+          username: callHistory[0].username,
+          initial: callHistory[0].initial,
+          avatarColor: callHistory[0].avatarColor,
+        }
+      : {
+          id: 'rahul',
+          name: 'Rahul Sharma',
+          username: 'rahul',
+          initial: 'R',
+          avatarColor: 'bg-[#0066FF]',
+        });
+
+  const handleSendChatMessage = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = chatInputText.trim();
+    if (!trimmed) return;
+
+    playTapSound();
+    const uname = sanitizeUsername(currentChatPartner.username);
+    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const myMsg: ChatMessage = {
+      id: `${Date.now()}_me`,
+      sender: 'me',
+      text: trimmed,
+      time: nowTime,
+    };
+
+    setChatThreads((prev) => ({
+      ...prev,
+      [uname]: [...(prev[uname] || []), myMsg],
+    }));
+    setChatInputText('');
+  };
+
+  const handleFileShareChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    playTapSound();
+    const uname = sanitizeUsername(currentChatPartner.username);
+    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const isImage = file.type.startsWith('image/');
+    const isVideo = file.type.startsWith('video/');
+    const objectUrl = URL.createObjectURL(file);
+
+    const fileMsg: ChatMessage = {
+      id: `${Date.now()}_file`,
+      sender: 'me',
+      text: isImage || isVideo ? '' : `Shared file: ${file.name}`,
+      time: nowTime,
+      attachmentUrl: objectUrl,
+      attachmentName: file.name,
+      attachmentType: isImage ? 'image' : isVideo ? 'video' : 'file',
+    };
+
+    setChatThreads((prev) => ({
+      ...prev,
+      [uname]: [...(prev[uname] || []), fileMsg],
+    }));
+    e.target.value = '';
   };
 
   const openIncoming = (contact?: ContactItem) => {
     setOpenMenuId(null);
     setIsSearchSheetOpen(false);
-    setSelectedContact(
+    const target =
       contact ||
-        contacts[0] || {
-          id: 'incoming',
-          name: 'Incoming Caller',
-          username: 'rahul',
-          initial: 'R',
-          avatarColor: 'bg-[#0066FF]',
-        }
-    );
+      contacts[0] || {
+        id: 'incoming',
+        name: 'Rahul Sharma',
+        username: 'rahul',
+        initial: 'R',
+        avatarColor: 'bg-[#0066FF]',
+      };
+    setSelectedContact(target);
+    recordCallHistoryEntry(target, 'incoming');
     setActiveScreen('incoming');
   };
 
-  const handleAddContact = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmedName = newContactName.trim();
-    const cleanUser = sanitizeUsername(newContactUsername);
-    if (!trimmedName || cleanUser.length < 3) return;
+  const handleAddContactFromSearch = async (userToAdd: DirectoryUser) => {
+    playTapSound(852, 1477);
+    const cleanUser = sanitizeUsername(userToAdd.username);
+    if (cleanUser.length < 3) return;
 
-    const item: ContactItem = {
-      id: Date.now().toString(),
-      name: trimmedName,
+    const finalName = (customDisplayNameInput.trim() || userToAdd.name).slice(0, 60);
+    const chosenColor =
+      userToAdd.avatarColor || AVATAR_COLORS[contacts.length % AVATAR_COLORS.length];
+
+    const newItem: ContactItem = {
+      id: cleanUser,
+      name: finalName,
       username: cleanUser,
-      initial: trimmedName.charAt(0).toUpperCase(),
-      avatarColor: AVATAR_COLORS[contacts.length % AVATAR_COLORS.length],
+      initial: finalName.charAt(0).toUpperCase() || cleanUser.charAt(0).toUpperCase(),
+      avatarColor: chosenColor,
     };
 
-    // Also lock this contact's @username into the registry so duplicates are prevented
+    if (firebaseUser) {
+      const contactPath = `users/${firebaseUser.uid}/contacts/${cleanUser}`;
+      try {
+        await setDoc(doc(db, 'users', firebaseUser.uid, 'contacts', cleanUser), {
+          ownerId: firebaseUser.uid,
+          name: finalName,
+          username: cleanUser,
+          avatarColor: chosenColor,
+          createdAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, contactPath);
+      }
+    } else {
+      setContacts((prev) => [newItem, ...prev.filter((c) => sanitizeUsername(c.username) !== cleanUser)]);
+    }
+
     const updatedRegistry = Array.from(new Set([...takenUsernames, cleanUser]));
     setTakenUsernames(updatedRegistry);
     saveTakenUsernamesRegistry(updatedRegistry);
 
-    setContacts((prev) => [item, ...prev]);
-    setSelectedContact(item);
-    setNewContactName('');
-    setNewContactUsername('');
-    setShowAddModal(false);
+    setSelectedContact(newItem);
+    setRecentlyAddedUsername(cleanUser);
+    setCustomDisplayNameInput('');
   };
 
-  const handleDeleteContact = (id: string) => {
-    setContacts((prev) => prev.filter((c) => c.id !== id));
+  const handleDeleteContact = async (id: string) => {
     setOpenMenuId(null);
+    if (firebaseUser) {
+      const contactPath = `users/${firebaseUser.uid}/contacts/${id}`;
+      try {
+        await deleteDoc(doc(db, 'users', firebaseUser.uid, 'contacts', id));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, contactPath);
+      }
+    } else {
+      setContacts((prev) => prev.filter((c) => c.id !== id));
+    }
   };
+
+  // Filter Contacts & Call History on the Home screen based on the Home Search Bar
+  const normalizedHomeSearch = homeHistorySearchQuery.trim().toLowerCase().replace(/^@+/, '');
+
+  const filteredContacts = contacts.filter((c) => {
+    if (!normalizedHomeSearch) return true;
+    return (
+      c.name.toLowerCase().includes(normalizedHomeSearch) ||
+      c.username.toLowerCase().includes(normalizedHomeSearch)
+    );
+  });
+
+  const filteredCallHistory = callHistory.filter((item) => {
+    if (!normalizedHomeSearch) return true;
+    return (
+      item.contactName.toLowerCase().includes(normalizedHomeSearch) ||
+      item.username.toLowerCase().includes(normalizedHomeSearch)
+    );
+  });
+
+  // Compute Search Results for the Dedicated "Add Contact by @username" Screen
+  const existingContactUsernamesSet = new Set(
+    contacts.map((c) => sanitizeUsername(c.username))
+  );
+
+  const directoryMatches: DirectoryUser[] = (() => {
+    const basePool: DirectoryUser[] = [...REGISTERED_DIRECTORY_USERS];
+    for (const u of takenUsernames) {
+      const clean = sanitizeUsername(u);
+      if (
+        clean &&
+        clean !== myUsername &&
+        !basePool.some((item) => item.username === clean)
+      ) {
+        basePool.push({
+          username: clean,
+          name: formatDisplayNameFromUsername(clean),
+          avatarColor: AVATAR_COLORS[basePool.length % AVATAR_COLORS.length],
+        });
+      }
+    }
+
+    if (cloudSearchedUser && !basePool.some((b) => b.username === cloudSearchedUser.username)) {
+      basePool.unshift(cloudSearchedUser);
+    }
+
+    if (!cleanAddQuery) {
+      return basePool.filter((u) => u.username !== myUsername);
+    }
+
+    const filtered = basePool.filter(
+      (u) =>
+        u.username !== myUsername &&
+        (u.username.includes(cleanAddQuery) ||
+          u.name.toLowerCase().includes(cleanAddQuery))
+    );
+
+    // If the user typed a valid 3+ char @username not yet in the pool, allow adding that exact @username
+    if (
+      cleanAddQuery.length >= 3 &&
+      cleanAddQuery !== myUsername &&
+      !filtered.some((u) => u.username === cleanAddQuery)
+    ) {
+      filtered.unshift({
+        username: cleanAddQuery,
+        name:
+          customDisplayNameInput.trim() || formatDisplayNameFromUsername(cleanAddQuery),
+        avatarColor: 'bg-[#0066FF]',
+      });
+    }
+
+    return filtered;
+  })();
 
   // Dynamic network bar styling based on connection state (Green = Excellent, Blue = Medium, Red = Weak)
   const networkBarConfig =
@@ -564,76 +1891,6 @@ export default function App() {
           badgeText: 'LOW',
         };
 
-  // ======================================================
-  // GMAIL SIGN-IN SCREEN
-  // ======================================================
-  if (!isSignedIn) {
-    return (
-      <div className="min-h-screen bg-white text-[#111827] flex items-center justify-center p-4">
-        <motion.div
-          initial={{ opacity: 0, y: 14 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.22 }}
-          className="w-full max-w-md bg-white rounded-[32px] p-7 sm:p-9 border border-blue-100 text-center space-y-7"
-        >
-          <div className="flex flex-col items-center">
-            <LetsTalkLogo size="lg" />
-            <div className="mt-4 text-3xl font-extrabold tracking-tight">
-              <span className="text-[#111827]">Lets</span>
-              <span className="text-[#0066FF]">Talk</span>
-            </div>
-            <p className="mt-1 text-sm font-medium text-[#4B5563]">
-              Talk Freely, Stay Connected
-            </p>
-          </div>
-
-          <div className="rounded-2xl bg-[#F5F9FF] p-4 space-y-2.5 text-left border border-blue-100">
-            <div className="flex items-center gap-3 text-sm font-semibold text-[#111827]">
-              <div className="w-8 h-8 rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center shrink-0">
-                <AtSign className="w-4 h-4" />
-              </div>
-              <span>Permanent Unique @username Identity</span>
-            </div>
-            <div className="flex items-center gap-3 text-sm font-semibold text-[#111827]">
-              <div className="w-8 h-8 rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center shrink-0">
-                <ShieldCheck className="w-4 h-4" />
-              </div>
-              <span>Locked to your Gmail — never taken by anyone else</span>
-            </div>
-            <div className="flex items-center gap-3 text-sm font-semibold text-[#111827]">
-              <div className="w-8 h-8 rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center shrink-0">
-                <Phone className="w-4 h-4" />
-              </div>
-              <span>Free HD Audio, Video &amp; Instant Chat</span>
-            </div>
-          </div>
-
-          <div className="space-y-3">
-            <button
-              type="button"
-              onClick={() => {
-                setIsSignedIn(true);
-                setActiveScreen('main');
-                setActiveTab('home');
-                openClaimUsernameModal();
-              }}
-              className="w-full min-h-[54px] px-5 py-3 rounded-2xl bg-[#0066FF] hover:bg-[#0055D4] active:scale-[0.99] text-white font-bold text-base flex items-center justify-center gap-3 transition-all cursor-pointer"
-            >
-              <div className="w-7 h-7 rounded-full bg-white flex items-center justify-center shrink-0">
-                <GoogleIcon className="w-4 h-4" />
-              </div>
-              <span>Continue with Google</span>
-            </button>
-
-            <p className="text-xs text-[#64748B]">
-              Sign in with Gmail to claim and lock your unique @username
-            </p>
-          </div>
-        </motion.div>
-      </div>
-    );
-  }
-
   return (
     <div className="min-h-screen bg-white text-[#111827] flex flex-col overflow-x-hidden">
       {/* Main Header */}
@@ -660,7 +1917,7 @@ export default function App() {
             </div>
           </button>
 
-          {/* Desktop Navigation Links */}
+          {/* Desktop Navigation Links: Home | Contacts | Chat | Profile */}
           <nav className="hidden md:flex items-center gap-6 text-sm font-semibold text-slate-600">
             <button
               type="button"
@@ -704,6 +1961,20 @@ export default function App() {
             >
               Chat
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveScreen('main');
+                setActiveTab('profile');
+              }}
+              className={`whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                activeScreen === 'main' && activeTab === 'profile'
+                  ? 'text-[#0066FF]'
+                  : 'hover:text-slate-900'
+              }`}
+            >
+              Profile
+            </button>
           </nav>
 
           {/* Right: Bell & Settings Button */}
@@ -740,7 +2011,7 @@ export default function App() {
       <main className="flex-1 w-full max-w-3xl mx-auto px-4 sm:px-6 pt-3 pb-36 md:pb-24">
         <AnimatePresence mode="wait">
           {/* ======================================================
-              HOME TAB
+              1ST TAB: HOME SCREEN
              ====================================================== */}
           {activeScreen === 'main' && activeTab === 'home' && (
             <motion.div
@@ -751,7 +2022,7 @@ export default function App() {
               transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
               className="space-y-4"
             >
-              {/* Dynamic Connection Quality Bar (Tap to test Excellent Green / Good Blue / Weak Red) */}
+              {/* Dynamic Connection Quality Bar */}
               <button
                 type="button"
                 onClick={cycleNetworkQuality}
@@ -783,160 +2054,128 @@ export default function App() {
                 </div>
               </button>
 
-              {/* Permanent Unique @username Bar right below the Network Bar */}
-              <div className="w-full rounded-2xl bg-[#F8FAFF] border border-blue-100 px-3.5 sm:px-4 py-2.5 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <AtSign className="w-4 h-4 text-[#0066FF] shrink-0" />
-                  <span className="text-xs sm:text-sm font-bold text-[#4B5563] whitespace-nowrap">
-                    Username:
-                  </span>
-                  <span className="font-mono font-extrabold text-sm sm:text-base text-[#0055D4] truncate">
-                    {formatUsername(myUsername)}
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-1.5 shrink-0">
+              {/* Call History Search Bar */}
+              <div className="w-full rounded-2xl bg-[#F8FAFF] border border-blue-100 focus-within:border-[#0066FF] focus-within:bg-white px-3.5 sm:px-4 py-2.5 flex items-center justify-between gap-2.5 transition-colors">
+                <Search className="w-4 h-4 text-[#0066FF] shrink-0" />
+                <input
+                  type="text"
+                  value={homeHistorySearchQuery}
+                  onChange={(e) => setHomeHistorySearchQuery(e.target.value)}
+                  placeholder="Search call history..."
+                  className="flex-1 min-w-0 bg-transparent text-sm font-semibold text-[#111827] placeholder:text-[#64748B] focus:outline-none"
+                />
+                {homeHistorySearchQuery && (
                   <button
                     type="button"
-                    onClick={openClaimUsernameModal}
-                    className="min-h-[34px] px-2.5 py-1 rounded-xl bg-[#EBF3FF] hover:bg-[#D7E8FF] text-[#0066FF] text-xs font-extrabold transition-colors cursor-pointer"
+                    onClick={() => setHomeHistorySearchQuery('')}
+                    aria-label="Clear search"
+                    className="w-6 h-6 rounded-full bg-blue-50 hover:bg-blue-100 text-[#0066FF] flex items-center justify-center shrink-0 cursor-pointer"
                   >
-                    Change
+                    <X className="w-3.5 h-3.5" />
                   </button>
-
-                  <button
-                    type="button"
-                    onClick={handleCopyUsername}
-                    className="min-h-[34px] px-2.5 py-1 rounded-xl bg-white hover:bg-[#EBF3FF] border border-blue-200 text-[#0066FF] text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer"
-                  >
-                    {copiedUsername ? (
-                      <>
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>Copy</span>
-                      </>
-                    )}
-                  </button>
-                </div>
+                )}
               </div>
 
-              {/* Your Contacts Section */}
+              {/* Call History Section on Home Screen */}
               <div className="space-y-3 pt-1">
                 <div className="flex items-center justify-between px-0.5">
-                  <h2 className="text-[19px] sm:text-[20px] font-extrabold text-[#111827]">
-                    Your Contacts
+                  <h2 className="text-[19px] sm:text-[20px] font-extrabold text-[#111827] flex items-center gap-2">
+                    <Clock className="w-5 h-5 text-[#0066FF]" />
+                    <span>Call History</span>
                   </h2>
-                  <button
-                    type="button"
-                    onClick={() => setShowAddModal(true)}
-                    className="flex items-center gap-1.5 text-sm font-bold text-[#0066FF] hover:text-[#0055D4] cursor-pointer min-h-[40px] px-2.5 rounded-xl hover:bg-[#EBF3FF]"
-                  >
-                    <UserPlus className="w-4 h-4" />
-                    <span>Add Contact</span>
-                  </button>
-                </div>
-
-                {contacts.length === 0 ? (
-                  <div className="bg-white rounded-[22px] p-8 border border-blue-100 text-center">
-                    <div className="w-14 h-14 mx-auto rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
-                      <Users className="w-7 h-7" />
-                    </div>
-                    <h3 className="mt-3.5 text-base font-extrabold text-[#111827]">
-                      No contacts added yet
-                    </h3>
-                    <p className="mt-1 text-xs font-medium text-[#526074]">
-                      Save a friend&apos;s @username for one-tap HD audio and video calling
-                    </p>
+                  {callHistory.length > 0 && (
                     <button
                       type="button"
-                      onClick={() => setShowAddModal(true)}
-                      className="mt-4 min-h-[44px] px-5 py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white text-sm font-bold inline-flex items-center gap-2 transition-colors cursor-pointer"
+                      onClick={() => {
+                        setCallHistory([]);
+                        saveCallHistory([]);
+                      }}
+                      className="text-xs font-bold text-[#64748B] hover:text-rose-600 cursor-pointer"
                     >
-                      <UserPlus className="w-4 h-4" />
-                      <span>Add First Contact</span>
+                      Clear History
                     </button>
+                  )}
+                </div>
+
+                {callHistory.length === 0 ? (
+                  <div className="bg-white rounded-[22px] p-8 border border-blue-100 text-center">
+                    <div className="w-14 h-14 mx-auto rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
+                      <Clock className="w-7 h-7" />
+                    </div>
+                    <h3 className="mt-3.5 text-base font-extrabold text-[#111827]">
+                      No call history yet
+                    </h3>
+                    <p className="mt-1 text-xs font-medium text-[#526074]">
+                      Your recent audio and video calls will appear here
+                    </p>
+                  </div>
+                ) : filteredCallHistory.length === 0 ? (
+                  <div className="bg-white rounded-[20px] p-5 border border-blue-100 text-center text-xs font-semibold text-[#526074]">
+                    No call history matching &ldquo;{homeHistorySearchQuery}&rdquo;
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    {contacts.map((contact) => (
-                      <div
-                        key={contact.id}
-                        className="relative bg-white rounded-[20px] px-3.5 py-3 border border-blue-100 flex items-center justify-between gap-3"
-                      >
-                        <div className="flex items-center gap-3.5 min-w-0">
-                          <div
-                            className={`w-12 h-12 rounded-full ${contact.avatarColor} text-white font-bold text-xl flex items-center justify-center shrink-0`}
-                          >
-                            {contact.initial}
+                    {filteredCallHistory.map((item) => {
+                      const historyContact: ContactItem = {
+                        id: item.username,
+                        name: item.contactName,
+                        username: item.username,
+                        initial: item.initial,
+                        avatarColor: item.avatarColor,
+                      };
+                      return (
+                        <div
+                          key={item.id}
+                          className="bg-white rounded-[20px] px-3.5 py-3 border border-blue-100 flex items-center justify-between gap-3"
+                        >
+                          <div className="flex items-center gap-3.5 min-w-0">
+                            <div
+                              className={`w-11 h-11 rounded-full ${item.avatarColor} text-white font-bold text-lg flex items-center justify-center shrink-0`}
+                            >
+                              {item.initial}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-[15px] font-bold text-[#111827] truncate">
+                                {item.contactName}
+                              </div>
+                              <div className="flex items-center gap-1.5 text-xs text-[#526074] truncate mt-0.5">
+                                {item.callType === 'incoming' ? (
+                                  <PhoneIncoming className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                ) : (
+                                  <PhoneOutgoing className="w-3.5 h-3.5 text-[#0066FF] shrink-0" />
+                                )}
+                                <span className="font-mono text-[#0066FF] font-semibold">
+                                  {formatUsername(item.username)}
+                                </span>
+                                <span>•</span>
+                                <span className="capitalize">{item.callType}</span>
+                                <span>•</span>
+                                <span>{item.timeLabel}</span>
+                              </div>
+                            </div>
                           </div>
 
-                          <div className="min-w-0">
-                            <div className="text-[16px] font-bold text-[#111827] truncate leading-snug">
-                              {contact.name}
-                            </div>
-                            <div className="mt-0.5 text-[12.5px] font-semibold text-[#0066FF] font-mono truncate">
-                              {formatUsername(contact.username)}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => startAudioCall(contact)}
-                            aria-label={`Audio call ${contact.name}`}
-                            className="w-11 h-11 rounded-full bg-[#E0F2FE] hover:bg-[#BAE6FD] text-[#0284C7] flex items-center justify-center transition-colors cursor-pointer"
-                          >
-                            <Phone className="w-5 h-5 fill-[#0284C7]" />
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => startVideoCall(contact)}
-                            aria-label={`Video call ${contact.name}`}
-                            className="w-11 h-11 rounded-full bg-[#EBF3FF] hover:bg-[#D7E8FF] text-[#0066FF] flex items-center justify-center transition-colors cursor-pointer"
-                          >
-                            <Video className="w-5 h-5 fill-[#0066FF]" />
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setOpenMenuId((prev) => (prev === contact.id ? null : contact.id))
-                            }
-                            aria-label={`More options for ${contact.name}`}
-                            className="w-8 h-11 rounded-full hover:bg-blue-50 text-[#64748B] flex items-center justify-center transition-colors cursor-pointer"
-                          >
-                            <MoreVertical className="w-5 h-5" />
-                          </button>
-                        </div>
-
-                        {openMenuId === contact.id && (
-                          <div className="absolute right-4 top-16 z-20 w-44 bg-white rounded-2xl shadow-lg border border-blue-100 py-1.5 text-sm">
+                          <div className="flex items-center gap-1.5 shrink-0">
                             <button
                               type="button"
-                              onClick={() => openIncoming(contact)}
-                              className="w-full px-4 py-2.5 text-left font-semibold text-slate-700 hover:bg-blue-50 flex items-center gap-2.5 cursor-pointer"
+                              onClick={() => startAudioCall(historyContact)}
+                              className="w-10 h-10 rounded-full bg-[#E0F2FE] hover:bg-[#BAE6FD] text-[#0284C7] flex items-center justify-center cursor-pointer"
+                              title="Audio Call"
                             >
-                              <PhoneIncoming className="w-4 h-4 text-[#0066FF]" />
-                              <span>Incoming UI</span>
+                              <Phone className="w-4 h-4 fill-[#0284C7]" />
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleDeleteContact(contact.id)}
-                              className="w-full px-4 py-2.5 text-left font-semibold text-rose-600 hover:bg-rose-50 flex items-center gap-2.5 cursor-pointer"
+                              onClick={() => startVideoCall(historyContact)}
+                              className="w-10 h-10 rounded-full bg-[#EBF3FF] hover:bg-[#D7E8FF] text-[#0066FF] flex items-center justify-center cursor-pointer"
+                              title="Video Call"
                             >
-                              <X className="w-4 h-4" />
-                              <span>Remove</span>
+                              <Video className="w-4 h-4 fill-[#0066FF]" />
                             </button>
                           </div>
-                        )}
-                      </div>
-                    ))}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -944,7 +2183,179 @@ export default function App() {
           )}
 
           {/* ======================================================
-              CONTACTS TAB (2ND TAB)
+              2ND TAB: PROFILE TAB (WHERE WALKIE TALKIE USED TO BE)
+              Contains User's Unique @username + Google Login System
+             ====================================================== */}
+          {activeScreen === 'main' && activeTab === 'profile' && (
+            <motion.div
+              key="tab-profile"
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              className="max-w-xl mx-auto space-y-4"
+            >
+              <div className="flex items-center justify-between px-1">
+                <h2 className="text-xl font-extrabold text-[#111827]">Your Profile</h2>
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 text-xs font-bold border border-emerald-200">
+                  <CloudCheck className="w-3.5 h-3.5" />
+                  <span>LetsTalk Identity</span>
+                </span>
+              </div>
+
+              {/* Card 1: Permanent Unique @username Card */}
+              <section className="bg-white rounded-[24px] p-5 border border-blue-100 space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    {userPhotoUrl ? (
+                      <img
+                        src={userPhotoUrl}
+                        alt={myName}
+                        referrerPolicy="no-referrer"
+                        className="w-16 h-16 rounded-full object-cover border-2 border-[#0066FF] shrink-0"
+                      />
+                    ) : (
+                      <div className="w-16 h-16 rounded-full bg-gradient-to-br from-[#3594FF] to-[#0055D4] flex items-center justify-center shrink-0">
+                        <User className="w-8 h-8 text-white fill-white" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <h3 className="text-[19px] font-extrabold text-[#111827] truncate leading-snug">
+                        {myName}
+                      </h3>
+                      <div className="mt-1 flex items-center gap-1.5">
+                        <span className="px-2.5 py-0.5 rounded-lg bg-[#EBF3FF] text-[#0055D4] font-extrabold font-mono text-sm">
+                          {formatUsername(myUsername)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleCopyUsername}
+                    aria-label="Copy Username"
+                    className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#F5F9FF] hover:bg-[#EBF3FF] border border-blue-200 text-[#0066FF] text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                  >
+                    {copiedUsername ? (
+                      <>
+                        <Check className="w-4 h-4" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-4 h-4" />
+                        <span>Copy</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="pt-3 border-t border-blue-50 flex items-center justify-between gap-3 flex-wrap">
+                  <div className="text-xs font-medium text-[#526074]">
+                    Share your <span className="font-mono font-bold text-[#0066FF]">{formatUsername(myUsername)}</span> so friends can add and call you.
+                  </div>
+                  <button
+                    type="button"
+                    onClick={openClaimUsernameModal}
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white text-xs font-bold cursor-pointer shrink-0"
+                  >
+                    Change @username
+                  </button>
+                </div>
+              </section>
+
+              {/* Card 2: Google / Gmail Login System Card */}
+              <section className="bg-white rounded-[24px] p-5 border border-blue-100 space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="w-11 h-11 rounded-2xl bg-[#F5F9FF] border border-blue-100 flex items-center justify-center shrink-0">
+                      <GoogleIcon className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-base font-extrabold text-[#111827]">
+                        Google / Gmail Login
+                      </h3>
+                      <p className="text-xs font-medium text-[#526074]">
+                        Lock your @username permanently to your Gmail account
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-xs font-bold ${
+                      isGoogleConnected
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : 'bg-blue-50 text-[#0066FF] border border-blue-200'
+                    }`}
+                  >
+                    {isGoogleConnected ? 'Connected' : 'Ready'}
+                  </span>
+                </div>
+
+                <div className="rounded-2xl bg-[#F8FAFF] border border-blue-100 p-3.5 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <GoogleIcon className="w-4 h-4 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-[#111827] truncate">
+                        {userEmail || 'No Gmail linked yet'}
+                      </div>
+                      <div className="text-[11px] font-medium text-[#64748B]">
+                        {isGoogleConnected
+                          ? 'Verified Google Account • Contacts & @username synced'
+                          : 'Sign in with Google to sync across all devices'}
+                      </div>
+                    </div>
+                  </div>
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                </div>
+
+                {authError && (
+                  <div className="rounded-2xl bg-rose-50 border border-rose-200 p-3 text-left flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <div className="text-xs font-semibold text-rose-700">{authError}</div>
+                  </div>
+                )}
+
+                <div className="flex flex-col sm:flex-row gap-2.5">
+                  <button
+                    type="button"
+                    onClick={handleGoogleSignIn}
+                    disabled={isSigningIn}
+                    className="flex-1 min-h-[48px] px-4 py-2.5 rounded-2xl bg-[#0066FF] hover:bg-[#0055D4] disabled:opacity-70 text-white font-bold text-sm flex items-center justify-center gap-2.5 transition-all cursor-pointer"
+                  >
+                    <div className="w-6 h-6 rounded-full bg-white flex items-center justify-center shrink-0">
+                      {isSigningIn ? (
+                        <RefreshCw className="w-3.5 h-3.5 text-[#0066FF] animate-spin" />
+                      ) : (
+                        <GoogleIcon className="w-3.5 h-3.5" />
+                      )}
+                    </div>
+                    <span>
+                      {isSigningIn
+                        ? 'Connecting Google...'
+                        : isGoogleConnected
+                        ? 'Switch Google / Gmail Account'
+                        : 'Sign in with Google / Gmail'}
+                    </span>
+                  </button>
+
+                  {isGoogleConnected && (
+                    <button
+                      type="button"
+                      onClick={handleSignOut}
+                      className="min-h-[48px] px-4 py-2.5 rounded-2xl bg-white hover:bg-rose-50 border border-blue-100 hover:border-rose-200 text-rose-600 font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <LogOut className="w-4 h-4" />
+                      <span>Sign Out</span>
+                    </button>
+                  )}
+                </div>
+              </section>
+            </motion.div>
+          )}
+
+          {/* ======================================================
+              3RD TAB: CONTACTS TAB
              ====================================================== */}
           {activeScreen === 'main' && activeTab === 'contacts' && (
             <motion.div
@@ -959,7 +2370,7 @@ export default function App() {
                 <h2 className="text-xl font-extrabold text-[#111827]">Contacts</h2>
                 <button
                   type="button"
-                  onClick={() => setShowAddModal(true)}
+                  onClick={openAddContactSearchScreen}
                   className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white text-sm font-bold flex items-center gap-2 cursor-pointer"
                 >
                   <UserPlus className="w-4 h-4" />
@@ -976,15 +2387,15 @@ export default function App() {
                     Your contact list is empty
                   </h3>
                   <p className="mt-1 text-sm text-[#526074]">
-                    Add contacts by name and @username to call them instantly.
+                    Search any @username to add them to your contacts for calling, messaging, and video calling.
                   </p>
                   <button
                     type="button"
-                    onClick={() => setShowAddModal(true)}
+                    onClick={openAddContactSearchScreen}
                     className="mt-5 min-h-[48px] px-6 py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white font-bold text-sm inline-flex items-center gap-2 cursor-pointer"
                   >
-                    <UserPlus className="w-4 h-4" />
-                    <span>Add Contact</span>
+                    <Search className="w-4 h-4" />
+                    <span>Search @username &amp; Add Contact</span>
                   </button>
                 </div>
               ) : (
@@ -992,7 +2403,7 @@ export default function App() {
                   {contacts.map((contact) => (
                     <div
                       key={contact.id}
-                      className="bg-white rounded-[20px] px-4 py-3.5 border border-blue-100 flex items-center justify-between gap-3"
+                      className="relative bg-white rounded-[20px] px-4 py-3.5 border border-blue-100 flex items-center justify-between gap-3"
                     >
                       <div className="flex items-center gap-3.5 min-w-0">
                         <div
@@ -1013,19 +2424,60 @@ export default function App() {
                       <div className="flex items-center gap-2 shrink-0">
                         <button
                           type="button"
+                          onClick={() => openChatWithContact(contact)}
+                          title="Message"
+                          className="w-11 h-11 rounded-full bg-[#F5F9FF] hover:bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center cursor-pointer"
+                        >
+                          <MessageSquare className="w-5 h-5" />
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => startAudioCall(contact)}
-                          className="w-11 h-11 rounded-full bg-[#E0F2FE] text-[#0284C7] flex items-center justify-center cursor-pointer"
+                          title="Audio Call"
+                          className="w-11 h-11 rounded-full bg-[#E0F2FE] hover:bg-[#BAE6FD] text-[#0284C7] flex items-center justify-center cursor-pointer"
                         >
                           <Phone className="w-5 h-5 fill-[#0284C7]" />
                         </button>
                         <button
                           type="button"
                           onClick={() => startVideoCall(contact)}
-                          className="w-11 h-11 rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center cursor-pointer"
+                          title="Video Call"
+                          className="w-11 h-11 rounded-full bg-[#EBF3FF] hover:bg-[#D7E8FF] text-[#0066FF] flex items-center justify-center cursor-pointer"
                         >
                           <Video className="w-5 h-5 fill-[#0066FF]" />
                         </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setOpenMenuId((prev) => (prev === contact.id ? null : contact.id))
+                          }
+                          aria-label={`More options for ${contact.name}`}
+                          className="w-8 h-10 rounded-full hover:bg-blue-50 text-[#64748B] flex items-center justify-center transition-colors cursor-pointer"
+                        >
+                          <MoreVertical className="w-5 h-5" />
+                        </button>
                       </div>
+
+                      {openMenuId === contact.id && (
+                        <div className="absolute right-4 top-16 z-20 w-44 bg-white rounded-2xl shadow-lg border border-blue-100 py-1.5 text-sm">
+                          <button
+                            type="button"
+                            onClick={() => openIncoming(contact)}
+                            className="w-full px-4 py-2.5 text-left font-semibold text-slate-700 hover:bg-blue-50 flex items-center gap-2.5 cursor-pointer"
+                          >
+                            <PhoneIncoming className="w-4 h-4 text-[#0066FF]" />
+                            <span>Incoming UI</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteContact(contact.id)}
+                            className="w-full px-4 py-2.5 text-left font-semibold text-rose-600 hover:bg-rose-50 flex items-center gap-2.5 cursor-pointer"
+                          >
+                            <X className="w-4 h-4" />
+                            <span>Remove</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1034,37 +2486,442 @@ export default function App() {
           )}
 
           {/* ======================================================
-              CHAT TAB (3RD TAB)
+              3RD TAB: CHAT TAB
              ====================================================== */}
           {activeScreen === 'main' && activeTab === 'chat' && (
             <motion.div
               key="tab-chat"
-              initial={{ opacity: 0, y: 10 }}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              className="fixed inset-0 z-50 bg-white flex flex-col"
+            >
+              {/* Top App Bar */}
+              <div className="bg-white border-b border-[#E5E7EB] px-3 py-2.5 flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-3 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('home');
+                      setActiveScreen('main');
+                    }}
+                    aria-label="Back"
+                    className="w-9 h-9 rounded-full hover:bg-slate-100 flex items-center justify-center text-[#5F6368] shrink-0 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-6 h-6" strokeWidth={2} />
+                  </button>
+
+                  <div
+                    className={`w-10 h-10 rounded-full ${currentChatPartner.avatarColor} text-white font-bold text-base flex items-center justify-center shrink-0 overflow-hidden`}
+                  >
+                    {currentChatPartner.initial}
+                  </div>
+
+                  <div className="min-w-0">
+                    <div className="text-[18px] font-bold text-[#202124] truncate leading-tight">
+                      {currentChatPartner.name}
+                    </div>
+                    <div className="flex items-center gap-1.5 mt-0.5">
+                      <span className="w-2 h-2 rounded-full bg-[#10B981] shrink-0" />
+                      <span className="text-[13px] text-[#5F6368] truncate">
+                        Online • {formatUsername(currentChatPartner.username)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => startAudioCall(currentChatPartner)}
+                    aria-label="Call"
+                    className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-[#5F6368] cursor-pointer"
+                  >
+                    <Phone className="w-5 h-5" strokeWidth={2} />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => startVideoCall(currentChatPartner)}
+                    aria-label="Video Call & Options"
+                    className="relative w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-[#5F6368] cursor-pointer"
+                  >
+                    <MoreVertical className="w-5 h-5" strokeWidth={2} />
+                    <span className="absolute top-2 right-2 w-2.5 h-2.5 rounded-full bg-[#1A73E8]" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Quick Contact Switcher Bar (if user has multiple saved contacts) */}
+              {contacts.length > 1 && (
+                <div className="bg-[#F8FAFC] border-b border-[#E5E7EB] px-4 py-2 flex items-center gap-2 overflow-x-auto shrink-0">
+                  {contacts.map((c) => {
+                    const isCurrent =
+                      sanitizeUsername(c.username) ===
+                      sanitizeUsername(currentChatPartner.username);
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => setActiveChatContact(c)}
+                        className={`px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer ${
+                          isCurrent
+                            ? 'bg-[#1A73E8] text-white'
+                            : 'bg-white border border-[#DADCE0] text-[#3C4043] hover:bg-slate-100'
+                        }`}
+                      >
+                        <span>{c.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Messages Conversation Area */}
+              <div className="flex-1 overflow-y-auto px-4 pt-6 pb-2 flex flex-col justify-end space-y-3 bg-white max-w-2xl w-full mx-auto">
+                {/* Date Pill */}
+                <div className="flex justify-center my-1">
+                  <span className="px-3.5 py-1 rounded-full bg-[#7A8086] text-white text-[12px] font-semibold">
+                    Today
+                  </span>
+                </div>
+
+                {/* Dynamic Messages for the Selected Contact */}
+                {(chatThreads[sanitizeUsername(currentChatPartner.username)] || []).length ===
+                0 ? (
+                  <div className="py-6 text-center space-y-1">
+                    <p className="text-sm font-semibold text-[#5F6368]">
+                      Start a conversation with {currentChatPartner.name}
+                    </p>
+                    <p className="text-xs text-[#80868B]">
+                      Messages, photos, videos, and files are end-to-end encrypted
+                    </p>
+                  </div>
+                ) : (
+                  (chatThreads[sanitizeUsername(currentChatPartner.username)] || []).map((msg) => (
+                    <div
+                      key={msg.id}
+                      className={`flex flex-col ${
+                        msg.sender === 'me' ? 'items-end' : 'items-start'
+                      } space-y-1`}
+                    >
+                      <div className="flex items-center gap-1.5 max-w-[85%]">
+                        <div
+                          className={`px-4 py-2.5 rounded-[22px] text-[16px] leading-snug ${
+                            msg.sender === 'me'
+                              ? 'bg-[#E8F0FE] text-[#174EA6]'
+                              : 'bg-[#F1F3F4] text-[#202124]'
+                          }`}
+                        >
+                          {msg.attachmentUrl && msg.attachmentType === 'image' && (
+                            <img
+                              src={msg.attachmentUrl}
+                              alt={msg.attachmentName || 'Shared photo'}
+                              className="rounded-2xl max-h-60 w-auto object-cover mb-1.5"
+                            />
+                          )}
+                          {msg.attachmentUrl && msg.attachmentType === 'video' && (
+                            <video
+                              src={msg.attachmentUrl}
+                              controls
+                              className="rounded-2xl max-h-60 w-auto mb-1.5"
+                            />
+                          )}
+                          {msg.attachmentUrl && msg.attachmentType === 'file' && (
+                            <a
+                              href={msg.attachmentUrl}
+                              download={msg.attachmentName}
+                              className="flex items-center gap-2 font-semibold underline"
+                            >
+                              <Paperclip className="w-4 h-4 shrink-0" />
+                              <span className="truncate max-w-[200px]">{msg.attachmentName}</span>
+                            </a>
+                          )}
+                          {msg.text && <div>{msg.text}</div>}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1 text-[12px] text-[#5F6368] px-1">
+                        {msg.sender === 'me' && (
+                          <CheckCheck className="w-4 h-4 text-[#5F6368]" strokeWidth={2} />
+                        )}
+                        <span>
+                          {msg.sender === 'me' ? `Delivered • ${msg.time}` : msg.time}
+                        </span>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {/* Bottom Composer Area:
+                  Left side: Single File / Image / Video Share option
+                  Right side: Send button */}
+              <form
+                onSubmit={handleSendChatMessage}
+                className="border-t border-[#E5E7EB] bg-white px-4 pt-2.5 pb-3.5 shrink-0 max-w-2xl w-full mx-auto"
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*,video/*,*/*"
+                  onChange={handleFileShareChange}
+                  className="hidden"
+                />
+
+                <input
+                  type="text"
+                  value={chatInputText}
+                  onChange={(e) => setChatInputText(e.target.value)}
+                  placeholder="Send message"
+                  className="w-full bg-transparent text-[17px] text-[#202124] placeholder:text-[#80868B] focus:outline-none py-1"
+                />
+
+                <div className="flex items-center justify-between pt-2">
+                  {/* Left Side: Only 1 single option for File / Image / Video Share */}
+                  <div className="flex items-center">
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      aria-label="Share file, image, or video"
+                      className="w-10 h-10 rounded-full text-[#5F6368] hover:bg-slate-100 hover:text-[#202124] flex items-center justify-center transition-colors cursor-pointer"
+                    >
+                      <Paperclip className="w-6 h-6" strokeWidth={2} />
+                    </button>
+                  </div>
+
+                  {/* Right Side: Circular Green Send Button */}
+                  <div className="flex items-center">
+                    <button
+                      type="submit"
+                      aria-label="Send message"
+                      className="w-11 h-11 rounded-full bg-[#1E8E3E] hover:bg-[#188038] active:scale-95 text-white flex items-center justify-center shadow-xs transition-all cursor-pointer"
+                    >
+                      <svg
+                        width="20"
+                        height="20"
+                        viewBox="0 0 24 24"
+                        fill="currentColor"
+                        aria-hidden="true"
+                        className="translate-x-0.5"
+                      >
+                        <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </motion.div>
+          )}
+
+          {/* ======================================================
+              DEDICATED ADD CONTACT & @USERNAME SEARCH INTERFACE
+              Opens when clicking "Add Contact" on Home or Contacts
+             ====================================================== */}
+          {activeScreen === 'add-contact' && (
+            <motion.div
+              key="screen-add-contact"
+              initial={{ opacity: 0, y: 12 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -10 }}
+              exit={{ opacity: 0, y: -12 }}
               transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
               className="max-w-2xl mx-auto space-y-4"
             >
-              <h2 className="text-xl font-extrabold text-[#111827] px-1">Chat</h2>
-              <div className="bg-white rounded-[24px] p-10 border border-blue-100 text-center">
-                <div className="w-16 h-16 mx-auto rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
-                  <MessageSquare className="w-8 h-8" />
+              {/* Top Header Bar with Back Button */}
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setActiveScreen('main')}
+                    className="min-w-[44px] min-h-[44px] rounded-xl bg-white border border-blue-100 hover:bg-blue-50 flex items-center justify-center text-[#0066FF] cursor-pointer"
+                  >
+                    <ArrowLeft className="w-5 h-5" />
+                  </button>
+                  <div>
+                    <h2 className="text-xl font-extrabold text-[#111827]">
+                      Search &amp; Add Contact
+                    </h2>
+                    <p className="text-xs font-medium text-[#526074]">
+                      Search any @username and add them to call, message, or video call
+                    </p>
+                  </div>
                 </div>
-                <h3 className="mt-4 text-lg font-extrabold text-[#111827]">No messages yet</h3>
-                <p className="mt-1 text-sm text-[#526074]">
-                  Add a contact or search by @username to start chatting.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    playTapSound();
-                    setIsSearchSheetOpen(true);
-                  }}
-                  className="mt-5 min-h-[48px] px-6 py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white font-bold text-sm cursor-pointer"
-                >
-                  Search @username
-                </button>
               </div>
+
+              {/* @username Live Search Box */}
+              <div className="bg-white rounded-[24px] p-4 border border-blue-100 space-y-3">
+                <label className="block text-xs font-bold text-[#4B5563]">
+                  Search by @username
+                </label>
+                <div className="px-4 py-3 rounded-2xl bg-[#F5F9FF] border border-blue-200 focus-within:border-[#0066FF] focus-within:bg-white flex items-center gap-2.5 min-h-[54px] transition-colors">
+                  <AtSign className="w-5 h-5 text-[#0066FF] shrink-0" />
+                  <input
+                    type="text"
+                    value={addContactSearchQuery}
+                    onChange={(e) => setAddContactSearchQuery(sanitizeUsername(e.target.value))}
+                    placeholder="Type username (e.g. rahul, imran, arjun)..."
+                    autoFocus
+                    className="flex-1 min-w-0 bg-transparent text-base sm:text-lg font-extrabold font-mono text-[#111827] placeholder:text-slate-400 placeholder:font-sans placeholder:text-sm placeholder:font-semibold focus:outline-none"
+                  />
+                  {addContactSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setAddContactSearchQuery('')}
+                      className="w-7 h-7 rounded-full bg-white hover:bg-blue-50 text-slate-400 flex items-center justify-center cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Optional Contact Nickname / Display Name field when searching a specific username */}
+                {cleanAddQuery.length >= 3 && (
+                  <div className="flex items-center gap-2 pt-1">
+                    <User className="w-4 h-4 text-[#0066FF] shrink-0" />
+                    <input
+                      type="text"
+                      value={customDisplayNameInput}
+                      onChange={(e) => setCustomDisplayNameInput(e.target.value)}
+                      placeholder={`Optional name for @${cleanAddQuery} (default: ${formatDisplayNameFromUsername(
+                        cleanAddQuery
+                      )})`}
+                      className="flex-1 min-w-0 text-xs font-semibold text-[#111827] bg-[#F8FAFF] border border-blue-100 rounded-xl px-3 py-2 focus:outline-none focus:border-[#0066FF]"
+                    />
+                  </div>
+                )}
+
+                {isSearchingCloudUser && (
+                  <div className="flex items-center gap-2 text-xs font-bold text-[#0066FF] px-1">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Searching @{cleanAddQuery} on LetsTalk...</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Search Results List with "Add Contact" + Call / Message / Video Call actions */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-[#64748B]">
+                    {cleanAddQuery
+                      ? `Matching @username Results (${directoryMatches.length})`
+                      : 'Suggested LetsTalk @usernames'}
+                  </span>
+                </div>
+
+                {directoryMatches.map((dirUser) => {
+                  const isAlreadySaved = existingContactUsernamesSet.has(dirUser.username);
+                  const savedContactObj: ContactItem =
+                    contacts.find((c) => sanitizeUsername(c.username) === dirUser.username) || {
+                      id: dirUser.username,
+                      name: dirUser.name,
+                      username: dirUser.username,
+                      initial: dirUser.name.charAt(0).toUpperCase() || 'U',
+                      avatarColor: dirUser.avatarColor,
+                    };
+
+                  return (
+                    <div
+                      key={dirUser.username}
+                      className="bg-white rounded-[22px] p-4 border border-blue-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5"
+                    >
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <div
+                          className={`w-12 h-12 rounded-full ${dirUser.avatarColor} text-white font-bold text-xl flex items-center justify-center shrink-0`}
+                        >
+                          {dirUser.name.charAt(0).toUpperCase()}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-base font-extrabold text-[#111827] truncate">
+                            {isAlreadySaved ? savedContactObj.name : dirUser.name}
+                          </div>
+                          <div className="flex items-center gap-1.5 mt-0.5">
+                            <span className="text-xs font-mono font-bold text-[#0066FF] truncate">
+                              {formatUsername(dirUser.username)}
+                            </span>
+                            {isAlreadySaved && (
+                              <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-[10px] font-bold border border-emerald-200">
+                                In Contacts
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap shrink-0">
+                        {!isAlreadySaved ? (
+                          <button
+                            type="button"
+                            onClick={() => handleAddContactFromSearch(dirUser)}
+                            className="flex-1 sm:flex-initial min-h-[42px] px-4 py-2 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                          >
+                            <UserPlus className="w-4 h-4" />
+                            <span>Add Contact</span>
+                          </button>
+                        ) : (
+                          <>
+                            <span className="min-h-[40px] px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-extrabold flex items-center gap-1">
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Added</span>
+                            </span>
+
+                            <button
+                              type="button"
+                              onClick={() => openChatWithContact(savedContactObj)}
+                              title="Message"
+                              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#F5F9FF] hover:bg-[#EBF3FF] text-[#0066FF] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <MessageSquare className="w-4 h-4" />
+                              <span>Message</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => startAudioCall(savedContactObj)}
+                              title="Audio Call"
+                              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#E0F2FE] hover:bg-[#BAE6FD] text-[#0284C7] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Phone className="w-4 h-4 fill-[#0284C7]" />
+                              <span>Call</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => startVideoCall(savedContactObj)}
+                              title="Video Call"
+                              className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#EBF3FF] hover:bg-[#D7E8FF] text-[#0066FF] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Video className="w-4 h-4 fill-[#0066FF]" />
+                              <span>Video</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {recentlyAddedUsername && (
+                <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-4 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 text-xs font-bold text-emerald-800">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>
+                      @{recentlyAddedUsername} added to your contacts! You can now call, message, or video call them.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveScreen('main');
+                      setActiveTab('home');
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shrink-0 cursor-pointer"
+                  >
+                    Go to Home
+                  </button>
+                </div>
+              )}
             </motion.div>
           )}
 
@@ -1090,54 +2947,6 @@ export default function App() {
                 </button>
                 <h2 className="text-xl font-extrabold text-[#111827]">Settings</h2>
               </div>
-
-              <section className="bg-white rounded-[24px] p-5 border border-blue-100 space-y-3.5">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <div className="w-16 h-16 rounded-full bg-gradient-to-br from-[#3594FF] to-[#0055D4] flex items-center justify-center shrink-0">
-                      <User className="w-8 h-8 text-white fill-white" />
-                    </div>
-                    <div className="min-w-0">
-                      <h3 className="text-[19px] font-extrabold text-[#111827] truncate leading-snug">
-                        {myName}
-                      </h3>
-                      <div className="mt-0.5 flex items-center gap-1.5 text-xs font-medium text-[#526074] truncate">
-                        <GoogleIcon className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">{userEmail}</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={handleCopyUsername}
-                    aria-label="Copy Username"
-                    className="min-w-[44px] min-h-[44px] rounded-xl hover:bg-blue-50 flex items-center justify-center text-[#0066FF] transition-colors cursor-pointer shrink-0"
-                  >
-                    {copiedUsername ? (
-                      <Check className="w-6 h-6 text-[#0066FF]" />
-                    ) : (
-                      <Copy className="w-6 h-6" strokeWidth={1.8} />
-                    )}
-                  </button>
-                </div>
-
-                <div className="pt-3 border-t border-blue-50 flex items-center justify-between gap-2 flex-wrap">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-semibold text-[#4B5563]">Your Username:</span>
-                    <span className="px-2.5 py-0.5 rounded-lg bg-[#EBF3FF] text-[#0055D4] font-extrabold font-mono text-base">
-                      {formatUsername(myUsername)}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={openClaimUsernameModal}
-                    className="px-3 py-1 rounded-lg bg-[#0066FF] hover:bg-[#0055D4] text-white text-xs font-bold cursor-pointer"
-                  >
-                    Change @username
-                  </button>
-                </div>
-              </section>
 
               <div className="bg-white rounded-[24px] divide-y divide-blue-50 border border-blue-100 overflow-hidden">
                 <div className="p-4 flex items-center justify-between gap-4">
@@ -1172,23 +2981,28 @@ export default function App() {
                       <Lock className="w-5 h-5" />
                     </div>
                     <div>
-                      <div className="font-bold text-sm text-[#111827]">Unique @username Registry Lock</div>
+                      <div className="font-bold text-sm text-[#111827]">
+                        LetsTalk @username Registry
+                      </div>
                       <div className="text-xs text-slate-500">
-                        {takenUsernames.length} usernames locked in global registry
+                        {takenUsernames.length} usernames locked against duplicates
                       </div>
                     </div>
                   </div>
-                  <span className="text-xs font-bold text-[#0066FF]">Protected</span>
+                  <span className="text-xs font-bold text-emerald-600">Synced</span>
                 </div>
               </div>
 
               <button
                 type="button"
-                onClick={() => setIsSignedIn(false)}
-                className="w-full min-h-[52px] px-5 py-3 rounded-2xl bg-white hover:bg-rose-50 border border-blue-100 hover:border-rose-200 text-rose-600 font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                onClick={() => {
+                  setActiveScreen('main');
+                  setActiveTab('profile');
+                }}
+                className="w-full min-h-[52px] px-5 py-3 rounded-2xl bg-[#0066FF] hover:bg-[#0055D4] text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
-                <LogOut className="w-4 h-4" />
-                <span>Sign Out</span>
+                <User className="w-4 h-4" />
+                <span>Open Profile (@username &amp; Google Login)</span>
               </button>
             </motion.div>
           )}
@@ -1205,11 +3019,18 @@ export default function App() {
               transition={{ duration: 0.2 }}
               className="max-w-md mx-auto bg-white rounded-[28px] p-8 border border-blue-100 text-center flex flex-col items-center justify-between min-h-[480px]"
             >
-              <div className="text-sm font-bold text-[#0066FF]">Incoming HD Call...</div>
+              <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-[#EBF3FF] text-xs font-extrabold text-[#0066FF]">
+                <PhoneIncoming className="w-4 h-4 animate-bounce" />
+                <span>
+                  {incomingCallPayload?.callType === 'video'
+                    ? 'Incoming HD Video Call...'
+                    : 'Incoming HD Audio Call...'}
+                </span>
+              </div>
 
               <div className="my-6 flex flex-col items-center">
                 <div
-                  className={`w-28 h-28 rounded-full ${selectedContact.avatarColor} text-white font-extrabold text-4xl flex items-center justify-center`}
+                  className={`w-28 h-28 rounded-full ${selectedContact.avatarColor} text-white font-extrabold text-4xl flex items-center justify-center ring-8 ring-blue-50`}
                 >
                   {selectedContact.initial}
                 </div>
@@ -1219,12 +3040,15 @@ export default function App() {
                 <p className="mt-1 text-sm font-semibold text-[#0066FF] font-mono">
                   {formatUsername(selectedContact.username)}
                 </p>
+                <p className="mt-2 text-xs font-medium text-[#526074]">
+                  End-to-End Encrypted P2P Call
+                </p>
               </div>
 
               <div className="w-full grid grid-cols-2 gap-3.5">
                 <button
                   type="button"
-                  onClick={() => setActiveScreen('main')}
+                  onClick={declineIncomingCall}
                   className="min-h-[60px] rounded-2xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-base flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <PhoneOff className="w-5 h-5" />
@@ -1233,10 +3057,14 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => startAudioCall(selectedContact)}
+                  onClick={answerIncomingCall}
                   className="min-h-[60px] rounded-2xl bg-[#0066FF] hover:bg-[#0055D4] text-white font-extrabold text-base flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <Phone className="w-5 h-5 fill-white" />
+                  {incomingCallPayload?.callType === 'video' ? (
+                    <Video className="w-5 h-5 fill-white" />
+                  ) : (
+                    <Phone className="w-5 h-5 fill-white" />
+                  )}
                   <span>Answer</span>
                 </button>
               </div>
@@ -1244,7 +3072,7 @@ export default function App() {
           )}
 
           {/* ======================================================
-              ACTIVE AUDIO CALL SCREEN
+              ACTIVE AUDIO CALL SCREEN (REAL WEBRTC + MIC STREAM)
              ====================================================== */}
           {activeScreen === 'audio-call' && (
             <motion.div
@@ -1255,17 +3083,24 @@ export default function App() {
               transition={{ duration: 0.2 }}
               className="max-w-lg mx-auto bg-white rounded-[28px] p-6 sm:p-8 border border-blue-100 flex flex-col justify-between gap-7"
             >
+              {/* Hidden Audio Element for WebRTC Remote Stream */}
+              <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
+
               <div className="flex items-center justify-between pb-3 border-b border-blue-50 text-xs font-bold">
                 <span className="text-[#10B981] flex items-center gap-1.5">
                   <ShieldCheck className="w-4 h-4" />
-                  <span>HD Secure Voice</span>
+                  <span>
+                    {callStatus === 'ringing' ? 'Ringing • P2P Direct...' : 'Connected • HD Voice'}
+                  </span>
                 </span>
-                <span className="font-mono tabular-nums text-[#111827] text-sm">04:18</span>
+                <span className="font-mono tabular-nums text-[#111827] text-sm font-extrabold">
+                  {callStatus === 'ringing' ? 'Dialing...' : formatCallDuration(callSeconds)}
+                </span>
               </div>
 
               <div className="py-2 flex flex-col items-center text-center">
                 <div
-                  className={`w-24 h-24 rounded-full ${selectedContact.avatarColor} text-white font-extrabold text-4xl flex items-center justify-center`}
+                  className={`w-24 h-24 rounded-full ${selectedContact.avatarColor} text-white font-extrabold text-4xl flex items-center justify-center ring-8 ring-blue-50`}
                 >
                   {selectedContact.initial}
                 </div>
@@ -1276,14 +3111,25 @@ export default function App() {
                   {formatUsername(selectedContact.username)}
                 </div>
 
+                {mediaNotice && (
+                  <div className="mt-2 px-3 py-1 rounded-full bg-blue-50 text-[#0066FF] text-[11px] font-semibold">
+                    {mediaNotice}
+                  </div>
+                )}
+
+                {/* Real-time Microphone Audio Level Bars */}
                 <div className="mt-6 flex items-end justify-center gap-1.5 h-10">
-                  {[35, 65, 90, 55, 100, 75, 45, 85, 95, 60, 40, 70].map((h, i) => (
+                  {micWaveBars.map((h, i) => (
                     <div
                       key={i}
-                      className={`w-1.5 rounded-full transition-all ${
+                      className={`w-1.5 rounded-full transition-all duration-100 ${
                         isMuted ? 'bg-slate-300' : 'bg-[#0066FF]'
                       }`}
-                      style={{ height: isMuted ? '8px' : `${Math.max(20, h * (isLoudBoost ? 1 : 0.7))}%` }}
+                      style={{
+                        height: isMuted
+                          ? '8px'
+                          : `${Math.max(20, Math.min(100, h * (isLoudBoost ? 1 : 0.75)))}%`,
+                      }}
                     />
                   ))}
                 </div>
@@ -1340,7 +3186,7 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => setIsMuted(!isMuted)}
+                  onClick={toggleMuteCall}
                   className={`min-h-[52px] rounded-2xl font-bold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer ${
                     isMuted ? 'bg-amber-500 text-white' : 'bg-[#F5F9FF] text-slate-700'
                   }`}
@@ -1351,7 +3197,7 @@ export default function App() {
 
                 <button
                   type="button"
-                  onClick={() => setActiveScreen('main')}
+                  onClick={endActiveCall}
                   className="min-h-[52px] rounded-2xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <PhoneOff className="w-5 h-5" />
@@ -1362,7 +3208,7 @@ export default function App() {
           )}
 
           {/* ======================================================
-              ACTIVE VIDEO CALL SCREEN
+              ACTIVE VIDEO CALL SCREEN (REAL WEBRTC + LIVE CAMERA)
              ====================================================== */}
           {activeScreen === 'video-call' && (
             <motion.div
@@ -1373,12 +3219,25 @@ export default function App() {
               transition={{ duration: 0.2 }}
               className="max-w-3xl mx-auto bg-white rounded-[28px] overflow-hidden border border-blue-100"
             >
+              <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
+
               <div
-                className={`relative min-h-[480px] sm:min-h-[520px] flex flex-col justify-between p-5 transition-all ${
-                  isLowLight ? 'bg-amber-50/70 brightness-105' : 'bg-[#F0F6FF]'
+                className={`relative min-h-[500px] sm:min-h-[540px] flex flex-col justify-between p-5 transition-all overflow-hidden ${
+                  isLowLight ? 'bg-amber-50/70 brightness-110' : 'bg-[#F0F6FF]'
                 }`}
               >
-                <div className="flex items-center justify-between px-4 py-3 rounded-2xl bg-white/95 backdrop-blur-md border border-blue-100">
+                {/* Remote Video Stream Background (if remote peer video is active) */}
+                {hasRemoteVideoStream && !isAudioOnly && (
+                  <video
+                    ref={remoteVideoRef}
+                    autoPlay
+                    playsInline
+                    className="absolute inset-0 w-full h-full object-cover z-0"
+                  />
+                )}
+
+                {/* Top Call Status Bar */}
+                <div className="relative z-10 flex items-center justify-between px-4 py-3 rounded-2xl bg-white/95 backdrop-blur-md border border-blue-100">
                   <div className="flex items-center gap-2 min-w-0">
                     <span className="font-extrabold text-[#111827] text-sm truncate">
                       {selectedContact.name}
@@ -1388,36 +3247,77 @@ export default function App() {
                     </span>
                   </div>
                   <span className="font-mono tabular-nums font-bold text-[#10B981] text-xs shrink-0">
-                    HD • 07:42
+                    {callStatus === 'ringing'
+                      ? 'Ringing...'
+                      : `HD • ${formatCallDuration(callSeconds)}`}
                   </span>
                 </div>
 
-                <div className="my-auto py-6 flex flex-col items-center justify-center text-center relative">
-                  <div
-                    className={`w-28 h-28 rounded-full ${selectedContact.avatarColor} text-white font-extrabold text-4xl flex items-center justify-center`}
-                  >
-                    {selectedContact.initial}
-                  </div>
-                  <h3 className="mt-3 text-xl font-extrabold text-[#111827]">
-                    {selectedContact.name}
-                  </h3>
-
-                  {/* Local PiP Camera */}
-                  <div className="mt-5 sm:mt-0 sm:absolute sm:bottom-2 sm:right-2 w-28 sm:w-36 h-38 sm:h-44 rounded-2xl bg-white border-2 border-blue-100 p-2.5 flex flex-col justify-between">
-                    <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
-                      <span>You</span>
-                      <RefreshCw className="w-3.5 h-3.5 text-[#0066FF]" />
-                    </div>
-                    <div className="my-auto flex items-center justify-center">
-                      <div className="w-11 h-11 rounded-full bg-[#EBF3FF] text-[#0066FF] font-bold text-xs flex items-center justify-center">
-                        {isCameraOff ? <VideoOff className="w-5 h-5" /> : 'S'}
+                {/* Center Stage: Remote Contact Avatar (when remote video not yet streaming) + Local Live Camera PiP */}
+                <div className="relative z-10 my-auto py-6 flex flex-col items-center justify-center text-center">
+                  {(!hasRemoteVideoStream || isAudioOnly) && (
+                    <>
+                      <div
+                        className={`w-28 h-28 rounded-full ${selectedContact.avatarColor} text-white font-extrabold text-4xl flex items-center justify-center ring-8 ring-white/70`}
+                      >
+                        {selectedContact.initial}
                       </div>
+                      <h3 className="mt-3 text-xl font-extrabold text-[#111827]">
+                        {selectedContact.name}
+                      </h3>
+                      <p className="text-xs font-semibold text-[#0066FF] mt-0.5">
+                        {isAudioOnly
+                          ? 'Audio-Only Low Data Mode'
+                          : callStatus === 'ringing'
+                          ? 'Ringing contact...'
+                          : 'Connected • Live Video Call'}
+                      </p>
+                    </>
+                  )}
+
+                  {/* Local PiP Live Camera Feed */}
+                  <div className="mt-5 sm:mt-0 sm:absolute sm:bottom-2 sm:right-2 w-32 sm:w-40 h-44 sm:h-48 rounded-2xl bg-slate-900 border-2 border-white shadow-md overflow-hidden flex flex-col justify-between relative">
+                    {hasLocalVideoStream && !isCameraOff && !isAudioOnly ? (
+                      <video
+                        ref={localVideoRef}
+                        autoPlay
+                        muted
+                        playsInline
+                        className={`absolute inset-0 w-full h-full object-cover ${
+                          cameraFacingMode === 'user' ? '-scale-x-100' : ''
+                        } ${isLowLight ? 'brightness-125 contrast-105' : ''}`}
+                      />
+                    ) : (
+                      <div className="absolute inset-0 bg-[#EBF3FF] flex flex-col items-center justify-center gap-1.5">
+                        <div className="w-11 h-11 rounded-full bg-white text-[#0066FF] font-bold text-xs flex items-center justify-center">
+                          {isCameraOff || isAudioOnly ? (
+                            <VideoOff className="w-5 h-5" />
+                          ) : (
+                            (myName || 'S').charAt(0).toUpperCase()
+                          )}
+                        </div>
+                        <span className="text-[10px] font-bold text-[#0066FF]">
+                          {isCameraOff ? 'Camera Off' : 'You'}
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="relative z-10 p-2 flex items-center justify-between text-[11px] font-bold text-white bg-gradient-to-b from-black/50 to-transparent">
+                      <span>You</span>
+                      <button
+                        type="button"
+                        onClick={flipCameraCall}
+                        title="Flip Camera"
+                        className="w-6 h-6 rounded-full bg-white/25 hover:bg-white/40 flex items-center justify-center text-white cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      </button>
                     </div>
-                    <div className="text-[10px] font-semibold text-slate-400 text-center">Camera</div>
                   </div>
                 </div>
 
-                <div className="space-y-2.5">
+                {/* Bottom Controls */}
+                <div className="relative z-10 space-y-2.5">
                   <div className="grid grid-cols-3 gap-2">
                     <button
                       type="button"
@@ -1456,24 +3356,24 @@ export default function App() {
                   <div className="p-2.5 rounded-2xl bg-white border border-blue-100 grid grid-cols-4 gap-2">
                     <button
                       type="button"
-                      onClick={() => setIsMuted(!isMuted)}
+                      onClick={toggleMuteCall}
                       className={`min-h-[48px] rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer ${
                         isMuted ? 'bg-amber-500 text-white' : 'bg-[#F5F9FF] text-slate-800'
                       }`}
                     >
                       {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-                      <span>Mute</span>
+                      <span>{isMuted ? 'Muted' : 'Mute'}</span>
                     </button>
 
                     <button
                       type="button"
-                      onClick={() => setIsCameraOff(!isCameraOff)}
+                      onClick={toggleCameraCall}
                       className={`min-h-[48px] rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer ${
                         isCameraOff ? 'bg-amber-500 text-white' : 'bg-[#F5F9FF] text-slate-800'
                       }`}
                     >
                       {isCameraOff ? <VideoOff className="w-4 h-4" /> : <Video className="w-4 h-4" />}
-                      <span>Cam</span>
+                      <span>{isCameraOff ? 'Cam Off' : 'Cam'}</span>
                     </button>
 
                     <button
@@ -1487,7 +3387,7 @@ export default function App() {
 
                     <button
                       type="button"
-                      onClick={() => setActiveScreen('main')}
+                      onClick={endActiveCall}
                       className="min-h-[48px] rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
                     >
                       <PhoneOff className="w-4 h-4" />
@@ -1501,144 +3401,10 @@ export default function App() {
         </AnimatePresence>
       </main>
 
-      {/* ======================================================
-          BOTTOM-CENTER FLOATING @USERNAME CALL & SEARCH BUTTON
-         ====================================================== */}
-      {activeScreen === 'main' && !isSearchSheetOpen && (
-        <div className="fixed bottom-20 md:bottom-8 left-1/2 -translate-x-1/2 z-30">
-          <button
-            type="button"
-            onClick={() => {
-              playTapSound();
-              setIsSearchSheetOpen(true);
-            }}
-            aria-label="Search & Call by @username"
-            className="w-15 h-15 rounded-2xl bg-[#0066FF] hover:bg-[#0055D4] active:scale-95 text-white border-2 border-white flex items-center justify-center transition-transform cursor-pointer"
-          >
-            <AtSign className="w-7 h-7" strokeWidth={2.5} />
-          </button>
-        </div>
-      )}
+
 
       {/* ======================================================
-          SMOOTH SLIDE-UP @USERNAME SEARCH & CALL SHEET
-         ====================================================== */}
-      <AnimatePresence>
-        {isSearchSheetOpen && (
-          <motion.div
-            key="search-backdrop"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.2 }}
-            className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-end justify-center"
-            onClick={() => setIsSearchSheetOpen(false)}
-          >
-            <motion.div
-              key="search-sheet"
-              initial={{ y: '100%' }}
-              animate={{ y: 0 }}
-              exit={{ y: '100%' }}
-              transition={{ type: 'spring', damping: 28, stiffness: 320 }}
-              onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-md bg-white rounded-t-[32px] p-5 pb-7 border-t border-blue-100 space-y-4"
-            >
-              {/* Drag Handle & Close Row */}
-              <div className="flex items-center justify-between">
-                <div className="w-9" />
-                <div className="w-11 h-1.5 rounded-full bg-slate-200" />
-                <button
-                  type="button"
-                  onClick={() => setIsSearchSheetOpen(false)}
-                  aria-label="Close search sheet"
-                  className="w-9 h-9 rounded-full hover:bg-blue-50 flex items-center justify-center text-slate-500 cursor-pointer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-
-              <div>
-                <h3 className="text-lg font-extrabold text-[#111827]">Call by @username</h3>
-                <p className="text-xs font-medium text-[#526074]">
-                  Enter any registered @username for instant HD Audio or Video Call
-                </p>
-              </div>
-
-              {/* @username Input Box */}
-              <div className="px-4 py-3 rounded-2xl bg-[#F5F9FF] border border-blue-200 flex items-center gap-2.5 min-h-[56px]">
-                <AtSign className="w-5 h-5 text-[#0066FF] shrink-0" />
-                <input
-                  type="text"
-                  value={searchUsernameQuery}
-                  onChange={(e) => setSearchUsernameQuery(sanitizeUsername(e.target.value))}
-                  placeholder="username (e.g. rahul, imran)"
-                  autoFocus
-                  className="flex-1 min-w-0 bg-transparent text-lg font-extrabold font-mono text-[#111827] placeholder:text-slate-400 placeholder:font-sans placeholder:text-sm placeholder:font-semibold focus:outline-none"
-                />
-                {searchUsernameQuery && (
-                  <button
-                    type="button"
-                    onClick={() => setSearchUsernameQuery('')}
-                    className="w-7 h-7 rounded-full bg-white hover:bg-blue-50 text-slate-400 flex items-center justify-center cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
-
-              {/* Quick Registered Users Chips */}
-              <div className="space-y-1.5">
-                <div className="text-[11px] font-bold text-[#64748B] uppercase tracking-wider">
-                  Registered Usernames
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {takenUsernames.slice(0, 6).map((u) => (
-                    <button
-                      key={u}
-                      type="button"
-                      onClick={() => {
-                        playTapSound();
-                        setSearchUsernameQuery(u);
-                      }}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold transition-colors cursor-pointer ${
-                        searchUsernameQuery === u
-                          ? 'bg-[#0066FF] text-white'
-                          : 'bg-[#F5F9FF] hover:bg-[#EBF3FF] text-[#0066FF] border border-blue-100'
-                      }`}
-                    >
-                      @{u}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Call Action Buttons */}
-              <div className="grid grid-cols-2 gap-3 pt-1">
-                <button
-                  type="button"
-                  onClick={() => startAudioCall()}
-                  className="min-h-[52px] rounded-2xl bg-[#0284C7] hover:bg-[#0369A1] text-white font-bold text-sm flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <Phone className="w-5 h-5 fill-white" />
-                  <span>Audio Call</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => startVideoCall()}
-                  className="min-h-[52px] rounded-2xl bg-[#0066FF] hover:bg-[#0055D4] text-white font-bold text-sm flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <Video className="w-5 h-5 fill-white" />
-                  <span>Video Call</span>
-                </button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* ======================================================
-          CLAIM / CHANGE UNIQUE @USERNAME MODAL (LIVE AVAILABILITY CHECK)
+          CLAIM / CHANGE UNIQUE @USERNAME MODAL (LIVE CHECK)
          ====================================================== */}
       <AnimatePresence>
         {showUsernameModal && (
@@ -1667,7 +3433,7 @@ export default function App() {
                       Claim Unique @username
                     </h3>
                     <p className="text-xs font-medium text-[#526074]">
-                      Live check against registered usernames
+                      Live availability check on LetsTalk
                     </p>
                   </div>
                 </div>
@@ -1682,7 +3448,7 @@ export default function App() {
 
               <div className="space-y-2.5">
                 <label className="block text-xs font-bold text-slate-600">
-                  Choose Your @username
+                  Choose Your @username (letters, numbers, underscore)
                 </label>
                 <div
                   className={`px-3.5 py-3 rounded-2xl border flex items-center gap-2 transition-colors ${
@@ -1717,6 +3483,13 @@ export default function App() {
                   <div className="flex items-center gap-2 text-xs font-bold text-amber-600 px-1">
                     <AlertCircle className="w-4 h-4 shrink-0" />
                     <span>Username must be at least 3 characters</span>
+                  </div>
+                )}
+
+                {cloudCheckingUsername && cleanDraft.length >= 3 && (
+                  <div className="flex items-center gap-2 text-xs font-bold text-[#0066FF] px-1">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span>Checking @{cleanDraft} on LetsTalk...</span>
                   </div>
                 )}
 
@@ -1788,9 +3561,9 @@ export default function App() {
 
               <button
                 type="submit"
-                disabled={!isDraftAvailable}
+                disabled={!isDraftAvailable || isSavingToCloud}
                 className={`w-full min-h-[48px] rounded-xl font-extrabold text-sm flex items-center justify-center gap-2 transition-all ${
-                  isDraftAvailable
+                  isDraftAvailable && !isSavingToCloud
                     ? 'bg-[#0066FF] hover:bg-[#0055D4] text-white cursor-pointer'
                     : 'bg-slate-200 text-slate-400 cursor-not-allowed'
                 }`}
@@ -1799,6 +3572,11 @@ export default function App() {
                   <>
                     <Check className="w-4 h-4" />
                     <span>Locked @{cleanDraft}!</span>
+                  </>
+                ) : isSavingToCloud ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    <span>Locking @{cleanDraft}...</span>
                   </>
                 ) : (
                   <>
@@ -1812,82 +3590,10 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {/* Add Contact Modal (By Name & @username) */}
-      <AnimatePresence>
-        {showAddModal && (
-          <motion.div
-            key="add-modal-backdrop"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4"
-          >
-            <motion.form
-              initial={{ opacity: 0, scale: 0.95, y: 10 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 10 }}
-              transition={{ duration: 0.18 }}
-              onSubmit={handleAddContact}
-              className="w-full max-w-sm bg-white rounded-[26px] p-6 border border-blue-100 space-y-4"
-            >
-              <div className="flex items-center justify-between">
-                <h3 className="text-lg font-extrabold text-[#111827]">Add Contact</h3>
-                <button
-                  type="button"
-                  onClick={() => setShowAddModal(false)}
-                  className="w-9 h-9 rounded-full hover:bg-blue-50 flex items-center justify-center text-slate-500 cursor-pointer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-
-              <div className="space-y-3">
-                <div>
-                  <label className="block text-xs font-bold text-slate-600 mb-1">Contact Name</label>
-                  <input
-                    type="text"
-                    value={newContactName}
-                    onChange={(e) => setNewContactName(e.target.value)}
-                    placeholder="Enter name (e.g. Rahul)"
-                    required
-                    className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#F5F9FF] border border-blue-200 text-sm font-semibold text-[#111827] focus:outline-none focus:border-[#0066FF]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-600 mb-1">
-                    Friend&apos;s @username
-                  </label>
-                  <div className="min-h-[46px] px-3.5 rounded-xl bg-[#F5F9FF] border border-blue-200 flex items-center gap-1.5 focus-within:border-[#0066FF]">
-                    <AtSign className="w-4 h-4 text-[#0066FF] shrink-0" />
-                    <input
-                      type="text"
-                      maxLength={20}
-                      value={newContactUsername}
-                      onChange={(e) => setNewContactUsername(sanitizeUsername(e.target.value))}
-                      placeholder="rahul_dubai"
-                      required
-                      className="w-full bg-transparent text-sm font-mono font-bold text-[#111827] focus:outline-none"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                className="w-full min-h-[48px] rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white font-bold text-sm flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Search className="w-4 h-4" />
-                <span>Save @username Contact</span>
-              </button>
-            </motion.form>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* Fixed 3-Tab Bottom Bar: Home | Contacts | Chat */}
+      {/* Fixed 4-Tab Bottom Bar: Home | Contacts | Chat | Profile */}
       <nav
         aria-label="Bottom Navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-blue-100 grid grid-cols-3 items-center h-16 px-2"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-blue-100 grid grid-cols-4 items-center h-16 px-2"
       >
         <button
           type="button"
@@ -1906,7 +3612,7 @@ export default function App() {
           />
           <span className="text-[11px] font-bold mt-0.5">Home</span>
           {activeScreen === 'main' && activeTab === 'home' && (
-            <span className="absolute bottom-0 left-6 right-6 h-[3px] rounded-full bg-[#0066FF]" />
+            <span className="absolute bottom-0 left-5 right-5 h-[3px] rounded-full bg-[#0066FF]" />
           )}
         </button>
 
@@ -1923,7 +3629,7 @@ export default function App() {
           <Users className="w-6 h-6" />
           <span className="text-[11px] font-semibold mt-0.5">Contacts</span>
           {activeScreen === 'main' && activeTab === 'contacts' && (
-            <span className="absolute bottom-0 left-6 right-6 h-[3px] rounded-full bg-[#0066FF]" />
+            <span className="absolute bottom-0 left-5 right-5 h-[3px] rounded-full bg-[#0066FF]" />
           )}
         </button>
 
@@ -1940,10 +3646,39 @@ export default function App() {
           <MessageSquare className="w-6 h-6" />
           <span className="text-[11px] font-semibold mt-0.5">Chat</span>
           {activeScreen === 'main' && activeTab === 'chat' && (
-            <span className="absolute bottom-0 left-6 right-6 h-[3px] rounded-full bg-[#0066FF]" />
+            <span className="absolute bottom-0 left-5 right-5 h-[3px] rounded-full bg-[#0066FF]" />
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setActiveScreen('main');
+            setActiveTab('profile');
+          }}
+          className={`relative flex flex-col items-center justify-center h-full cursor-pointer ${
+            activeScreen === 'main' && activeTab === 'profile' ? 'text-[#0066FF]' : 'text-[#526074]'
+          }`}
+        >
+          <User
+            className={`w-6 h-6 ${
+              activeScreen === 'main' && activeTab === 'profile' ? 'fill-[#0066FF]' : ''
+            }`}
+          />
+          <span className="text-[11px] font-semibold mt-0.5">Profile</span>
+          {activeScreen === 'main' && activeTab === 'profile' && (
+            <span className="absolute bottom-0 left-5 right-5 h-[3px] rounded-full bg-[#0066FF]" />
           )}
         </button>
       </nav>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <LetsTalkAppContent />
+    </ErrorBoundary>
   );
 }

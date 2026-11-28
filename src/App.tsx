@@ -542,7 +542,7 @@ function LetsTalkAppContent() {
   const [cameraFacingMode, setCameraFacingMode] = useState<'user' | 'environment'>('user');
 
   // Real WebRTC & Live Call state
-  const [callStatus, setCallStatus] = useState<'idle' | 'ringing' | 'connected'>('idle');
+  const [callStatus, setCallStatus] = useState<'idle' | 'ringing' | 'connected' | 'failed'>('idle');
   const [callSeconds, setCallSeconds] = useState(0);
   const [activeCallId, setActiveCallId] = useState<string | null>(null);
   const [incomingCallPayload, setIncomingCallPayload] = useState<IncomingCallPayload | null>(null);
@@ -1263,13 +1263,13 @@ function LetsTalkAppContent() {
               data.offerSdp &&
               !handledCallIdsRef.current.has(callId)
             ) {
-              // Only filter stale old calls on the very first snapshot (prevents clock-skew drops on live incoming calls)
+              // Only filter genuinely old calls (>10 min) on the very first snapshot
               if (isInitialSnapshot) {
                 const createdMs =
                   data.createdAt && typeof data.createdAt.toMillis === 'function'
                     ? data.createdAt.toMillis()
                     : Date.now();
-                if (Math.abs(Date.now() - createdMs) > 180000) {
+                if (Date.now() - createdMs > 600000) {
                   handledCallIdsRef.current.add(callId);
                   return;
                 }
@@ -1425,7 +1425,7 @@ function LetsTalkAppContent() {
         createdAt: serverTimestamp(),
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, candPath);
+      console.warn(`ICE candidate write skipped (${candPath}):`, err);
     }
   };
 
@@ -1582,12 +1582,14 @@ function LetsTalkAppContent() {
     setActiveScreen(mode === 'video' ? 'video-call' : 'audio-call');
 
     if (!firebaseUser) {
+      setCallStatus('failed');
       setMediaNotice('Please sign in with Google in the Profile tab first to make live calls.');
       return;
     }
 
     const targetUsername = sanitizeUsername(target.username);
     if (targetUsername.length < 3) {
+      setCallStatus('failed');
       setMediaNotice('Invalid contact @username.');
       return;
     }
@@ -1597,11 +1599,13 @@ function LetsTalkAppContent() {
       const calleeUid = calleeSnap.exists() ? (calleeSnap.data()?.uid as string) : null;
 
       if (!calleeUid) {
+        setCallStatus('failed');
         setMediaNotice(`@${targetUsername} is not registered on LetsTalk.`);
         return;
       }
 
       if (calleeUid === firebaseUser.uid) {
+        setCallStatus('failed');
         setMediaNotice(
           `@${targetUsername} belongs to your own Google account! Please sign in with a different Google account on the 2nd device to call.`
         );
@@ -1729,6 +1733,7 @@ function LetsTalkAppContent() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to send call signal';
       console.error('initiateWebRTCCall failed:', err);
+      setCallStatus('failed');
       setMediaNotice(`Call failed: ${msg}`);
     }
   };
@@ -3666,14 +3671,30 @@ function LetsTalkAppContent() {
               <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
 
               <div className="flex items-center justify-between pb-3 border-b border-blue-50 text-xs font-bold">
-                <span className="text-[#10B981] flex items-center gap-1.5">
-                  <ShieldCheck className="w-4 h-4" />
+                <span
+                  className={`flex items-center gap-1.5 ${
+                    callStatus === 'failed' ? 'text-rose-600' : 'text-[#10B981]'
+                  }`}
+                >
+                  {callStatus === 'failed' ? (
+                    <AlertCircle className="w-4 h-4" />
+                  ) : (
+                    <ShieldCheck className="w-4 h-4" />
+                  )}
                   <span>
-                    {callStatus === 'ringing' ? 'Ringing • P2P Direct...' : 'Connected • HD Voice'}
+                    {callStatus === 'connected'
+                      ? 'Connected • HD Voice'
+                      : callStatus === 'failed'
+                      ? 'Call Not Connected'
+                      : 'Ringing • P2P Direct...'}
                   </span>
                 </span>
                 <span className="font-mono tabular-nums text-[#111827] text-sm font-extrabold">
-                  {callStatus === 'ringing' ? 'Dialing...' : formatCallDuration(callSeconds)}
+                  {callStatus === 'connected'
+                    ? formatCallDuration(callSeconds)
+                    : callStatus === 'failed'
+                    ? 'Failed'
+                    : 'Dialing...'}
                 </span>
               </div>
 
@@ -3691,7 +3712,13 @@ function LetsTalkAppContent() {
                 </div>
 
                 {mediaNotice && (
-                  <div className="mt-2 px-3 py-1 rounded-full bg-blue-50 text-[#0066FF] text-[11px] font-semibold">
+                  <div
+                    className={`mt-2.5 px-3.5 py-2 rounded-2xl text-xs font-semibold max-w-sm ${
+                      callStatus === 'failed'
+                        ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                        : 'bg-blue-50 text-[#0066FF]'
+                    }`}
+                  >
                     {mediaNotice}
                   </div>
                 )}
@@ -3825,10 +3852,16 @@ function LetsTalkAppContent() {
                       {formatUsername(selectedContact.username)}
                     </span>
                   </div>
-                  <span className="font-mono tabular-nums font-bold text-[#10B981] text-xs shrink-0">
-                    {callStatus === 'ringing'
-                      ? 'Ringing...'
-                      : `HD • ${formatCallDuration(callSeconds)}`}
+                  <span
+                    className={`font-mono tabular-nums font-bold text-xs shrink-0 ${
+                      callStatus === 'failed' ? 'text-rose-600' : 'text-[#10B981]'
+                    }`}
+                  >
+                    {callStatus === 'connected'
+                      ? `HD • ${formatCallDuration(callSeconds)}`
+                      : callStatus === 'failed'
+                      ? 'Failed'
+                      : 'Ringing...'}
                   </span>
                 </div>
 
@@ -3847,11 +3880,25 @@ function LetsTalkAppContent() {
                       <p className="text-xs font-semibold text-[#0066FF] mt-0.5">
                         {isAudioOnly
                           ? 'Audio-Only Low Data Mode'
-                          : callStatus === 'ringing'
-                          ? 'Ringing contact...'
-                          : 'Connected • Live Video Call'}
+                          : callStatus === 'connected'
+                          ? 'Connected • Live Video Call'
+                          : callStatus === 'failed'
+                          ? 'Call Not Connected'
+                          : 'Ringing contact...'}
                       </p>
                     </>
+                  )}
+
+                  {mediaNotice && (
+                    <div
+                      className={`mt-3 px-3.5 py-2 rounded-2xl text-xs font-semibold max-w-sm ${
+                        callStatus === 'failed'
+                          ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                          : 'bg-white/90 text-[#0066FF] border border-blue-100'
+                      }`}
+                    >
+                      {mediaNotice}
+                    </div>
                   )}
 
                   {/* Local PiP Live Camera Feed */}

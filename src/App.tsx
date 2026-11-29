@@ -221,9 +221,9 @@ function optimizeOpusSdp(sdp: string): string {
     }
 
     const desiredParams: Record<string, string> = {
-      minptime: '20',
+      minptime: '10',
       useinbandfec: '1',
-      maxaveragebitrate: '32000',
+      maxaveragebitrate: '96000',
       maxplaybackrate: '48000',
       'sprop-maxcapturerate': '48000',
       cbr: '0',
@@ -258,27 +258,6 @@ function optimizeOpusSdp(sdp: string): string {
         .map(([k, v]) => `${k}=${v}`)
         .join(';');
       lines.splice(rtpmapIndex + 1, 0, `${fmtpPrefix}${merged}`);
-      audioSectionEnd += 1;
-    }
-
-    // Ensure 20ms packetization (50 packets/sec instead of 100) for cleaner international routing
-    const ptimeIdx = lines.findIndex(
-      (l, idx) => idx > audioSectionStart && idx < audioSectionEnd && l.startsWith('a=ptime:')
-    );
-    if (ptimeIdx !== -1) {
-      lines[ptimeIdx] = 'a=ptime:20';
-    } else {
-      lines.splice(audioSectionStart + 1, 0, 'a=ptime:20');
-      audioSectionEnd += 1;
-    }
-
-    const maxptimeIdx = lines.findIndex(
-      (l, idx) => idx > audioSectionStart && idx < audioSectionEnd && l.startsWith('a=maxptime:')
-    );
-    if (maxptimeIdx !== -1) {
-      lines[maxptimeIdx] = 'a=maxptime:40';
-    } else {
-      lines.splice(audioSectionStart + 2, 0, 'a=maxptime:40');
     }
 
     return lines.join(eol);
@@ -287,10 +266,10 @@ function optimizeOpusSdp(sdp: string): string {
   }
 }
 
-// Smooth out international jitter spikes (e.g., India <-> Saudi Arabia) using adaptive WebRTC jitter buffer hints
+// Keep WebRTC audio receiver at ultra-low real-time latency (0ms artificial hold = instant voice)
 function configureReceiverJitterBuffer(
   receiver: RTCRtpReceiver | undefined,
-  targetSeconds = 0.14
+  targetSeconds = 0
 ) {
   if (!receiver || receiver.track?.kind !== 'audio') return;
   try {
@@ -309,12 +288,12 @@ function configureReceiverJitterBuffer(
   }
 }
 
-// Prioritize audio over video and cap sender bitrates so video calls never starve voice on international links
+// Prioritize rich fullband audio (96kbps) over video so natural voice warmth & clarity are always preserved
 async function applyOptimalSenderParameters(
   pc: RTCPeerConnection,
   options?: { audioMaxBitrate?: number; videoMaxBitrate?: number }
 ) {
-  const audioMaxBitrate = options?.audioMaxBitrate ?? 32000;
+  const audioMaxBitrate = options?.audioMaxBitrate ?? 96000;
   const videoMaxBitrate = options?.videoMaxBitrate ?? 450000;
 
   for (const sender of pc.getSenders()) {
@@ -833,7 +812,7 @@ function LetsTalkAppContent() {
   const [isMuted, setIsMuted] = useState(false);
   const [isSpeakerOn, setIsSpeakerOn] = useState(true);
   const [isLoudBoost, setIsLoudBoost] = useState(false);
-  const [isNoiseCut, setIsNoiseCut] = useState(false);
+  const [isNoiseCut, setIsNoiseCut] = useState(true);
   const [isCameraOff, setIsCameraOff] = useState(false);
   const [cameraFacingMode, setCameraFacingMode] = useState<'user' | 'environment'>('user');
   const [pipCorner, setPipCorner] = useState<'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'>('bottom-right');
@@ -1785,18 +1764,59 @@ function LetsTalkAppContent() {
     }
   }, [isLoudBoost, isSpeakerOn, callStatus, activeScreen]);
 
-  // Apply Noise Cut toggle dynamically to the active microphone track (keep autoGainControl OFF to prevent volume pumping)
-  useEffect(() => {
-    const audioTrack = localStreamRef.current?.getAudioTracks()[0];
-    if (!audioTrack || typeof audioTrack.applyConstraints !== 'function') return;
-    audioTrack
-      .applyConstraints({
+  // Real hardware Noise Cut toggle: re-acquires mic & hot-swaps via RTCRtpSender.replaceTrack
+  // because Android Chrome ignores noiseSuppression changes in applyConstraints() on running tracks.
+  const toggleNoiseCutCall = async () => {
+    const nextNoiseCut = !isNoiseCut;
+    setIsNoiseCut(nextNoiseCut);
+    const currentAudioTrack = localStreamRef.current?.getAudioTracks()[0];
+    if (!currentAudioTrack) return;
+
+    try {
+      await currentAudioTrack.applyConstraints({
         echoCancellation: true,
-        noiseSuppression: isNoiseCut,
+        noiseSuppression: nextNoiseCut,
         autoGainControl: false,
-      })
-      .catch(() => {});
-  }, [isNoiseCut]);
+      });
+    } catch {
+      // Fallback to hardware stream re-acquisition below
+    }
+
+    if (navigator.mediaDevices?.getUserMedia && localStreamRef.current) {
+      try {
+        const freshAudioStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: nextNoiseCut,
+            autoGainControl: false,
+            channelCount: 1,
+          },
+          video: false,
+        });
+        const newAudioTrack = freshAudioStream.getAudioTracks()[0];
+        if (newAudioTrack) {
+          newAudioTrack.enabled = !isMuted;
+          const oldAudioTracks = localStreamRef.current.getAudioTracks();
+          if (peerConnectionRef.current) {
+            const audioSender = peerConnectionRef.current
+              .getSenders()
+              .find((s) => s.track?.kind === 'audio');
+            if (audioSender) {
+              await audioSender.replaceTrack(newAudioTrack);
+              void applyOptimalSenderParameters(peerConnectionRef.current);
+            }
+          }
+          oldAudioTracks.forEach((t) => {
+            localStreamRef.current?.removeTrack(t);
+            t.stop();
+          });
+          localStreamRef.current.addTrack(newAudioTrack);
+        }
+      } catch {
+        // Keep active track if mic re-acquire fails
+      }
+    }
+  };
 
   // Live Call Timer: Strictly ONLY counts seconds after the other user answers (callStatus === 'connected')
   useEffect(() => {
@@ -1954,14 +1974,7 @@ function LetsTalkAppContent() {
             : false,
       });
 
-      // Hint WebRTC encoders for optimal voice clarity & smooth low-bandwidth video
-      stream.getAudioTracks().forEach((track) => {
-        try {
-          track.contentHint = 'speech';
-        } catch {
-          // Ignore unsupported contentHint
-        }
-      });
+      // Leave audio contentHint unset so Opus runs in fullband natural voice mode (not thin narrowband speech)
       stream.getVideoTracks().forEach((track) => {
         try {
           track.contentHint = 'motion';
@@ -2151,7 +2164,7 @@ function LetsTalkAppContent() {
           setNetworkQuality(nextTier);
 
           const audioMaxBitrate =
-            nextTier === 'weak' ? 20000 : nextTier === 'medium' ? 28000 : 32000;
+            nextTier === 'weak' ? 48000 : nextTier === 'medium' ? 64000 : 96000;
           const videoMaxBitrate =
             nextTier === 'weak' ? 140000 : nextTier === 'medium' ? 260000 : 450000;
 
@@ -2200,7 +2213,7 @@ function LetsTalkAppContent() {
 
     pc.ontrack = (event) => {
       if (event.track.kind === 'audio') {
-        configureReceiverJitterBuffer(event.receiver, 0.1);
+        configureReceiverJitterBuffer(event.receiver, 0);
         if (!remoteAudioMedia.getTracks().some((t) => t.id === event.track.id)) {
           remoteAudioMedia.addTrack(event.track);
         }
@@ -3674,15 +3687,10 @@ function LetsTalkAppContent() {
 
     if (walkieLocalStreamRef.current) {
       walkieLocalStreamRef.current.getAudioTracks().forEach((track) => {
-        try {
-          track.contentHint = 'speech';
-        } catch {
-          // Ignore unsupported contentHint
-        }
         track.enabled = walkieSelfHoldingRef.current;
         pc.addTrack(track, walkieLocalStreamRef.current!);
       });
-      void applyOptimalSenderParameters(pc, { audioMaxBitrate: 28000 });
+      void applyOptimalSenderParameters(pc, { audioMaxBitrate: 96000 });
     }
 
     const bindDataChannel = (dc: RTCDataChannel) => {
@@ -3712,7 +3720,7 @@ function LetsTalkAppContent() {
     walkieRemoteStreamRef.current = remoteMedia;
 
     pc.ontrack = (event) => {
-      configureReceiverJitterBuffer(event.receiver, 0.14);
+      configureReceiverJitterBuffer(event.receiver, 0);
 
       const incomingStream = event.streams && event.streams[0];
       if (incomingStream) {
@@ -3857,7 +3865,7 @@ function LetsTalkAppContent() {
         micStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
-            noiseSuppression: false,
+            noiseSuppression: true,
             autoGainControl: false,
             channelCount: 1,
           },
@@ -6747,7 +6755,7 @@ function LetsTalkAppContent() {
 
                 <button
                   type="button"
-                  onClick={() => setIsNoiseCut(!isNoiseCut)}
+                  onClick={() => void toggleNoiseCutCall()}
                   className={`min-h-[48px] px-2.5 py-2 rounded-2xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
                     isNoiseCut
                       ? 'bg-[#0066FF] text-white'

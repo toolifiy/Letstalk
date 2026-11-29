@@ -255,6 +255,177 @@
         }
       },
       "required": ["callerUid", "calleeUid", "senderUid", "candidate", "sdpMid", "sdpMLineIndex", "createdAt"]
+    },
+    "WalkieRoom": {
+      "title": "WalkieRoom",
+      "description": "Real-time Push-to-Talk (Walkie-Talkie) WebRTC P2P signaling room shared strictly between two participants.",
+      "type": "object",
+      "properties": {
+        "user1Uid": {
+          "type": "string",
+          "description": "Lexicographically smaller Firebase Auth UID (WebRTC offerer).",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "user2Uid": {
+          "type": "string",
+          "description": "Lexicographically larger Firebase Auth UID (WebRTC answerer).",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "user1Username": {
+          "type": "string",
+          "description": "Claimed @username of user1.",
+          "minLength": 3,
+          "maxLength": 20,
+          "pattern": "^[a-z0-9_]{3,20}$"
+        },
+        "user2Username": {
+          "type": "string",
+          "description": "Claimed @username of user2.",
+          "minLength": 3,
+          "maxLength": 20,
+          "pattern": "^[a-z0-9_]{3,20}$"
+        },
+        "user1Active": {
+          "type": "boolean",
+          "description": "Whether user1 is currently active in the walkie room."
+        },
+        "user2Active": {
+          "type": "boolean",
+          "description": "Whether user2 is currently active in the walkie room."
+        },
+        "user1Talking": {
+          "type": "boolean",
+          "description": "Whether user1 is currently holding the push-to-talk mic."
+        },
+        "user2Talking": {
+          "type": "boolean",
+          "description": "Whether user2 is currently holding the push-to-talk mic."
+        },
+        "offerNonce": {
+          "type": "string",
+          "description": "Session nonce for the active SDP offer.",
+          "minLength": 0,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "answerNonce": {
+          "type": "string",
+          "description": "Session nonce matching the answered SDP offer.",
+          "minLength": 0,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "user2SessionId": {
+          "type": "string",
+          "description": "Session identifier incremented when user2 joins or rejoins.",
+          "minLength": 0,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
+        "offerSdp": {
+          "type": "string",
+          "description": "WebRTC SDP offer string from user1.",
+          "minLength": 0,
+          "maxLength": 65536
+        },
+        "answerSdp": {
+          "type": "string",
+          "description": "WebRTC SDP answer string from user2.",
+          "minLength": 0,
+          "maxLength": 65536
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last walkie room update."
+        }
+      },
+      "required": [
+        "user1Uid",
+        "user2Uid",
+        "user1Username",
+        "user2Username",
+        "user1Active",
+        "user2Active",
+        "user1Talking",
+        "user2Talking",
+        "offerNonce",
+        "answerNonce",
+        "user2SessionId",
+        "offerSdp",
+        "answerSdp",
+        "updatedAt"
+      ]
+    },
+    "WalkieCandidate": {
+      "title": "WalkieCandidate",
+      "description": "WebRTC ICE candidate exchanged inside a walkie-talkie room subcollection.",
+      "type": "object",
+      "properties": {
+        "user1Uid": {
+          "type": "string",
+          "description": "UID of user1 in the walkie room.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "user2Uid": {
+          "type": "string",
+          "description": "UID of user2 in the walkie room.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderUid": {
+          "type": "string",
+          "description": "UID of the participant sending this ICE candidate.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sessionNonce": {
+          "type": "string",
+          "description": "Session nonce correlating this ICE candidate to the active SDP offer.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "candidate": {
+          "type": "string",
+          "description": "ICE candidate string.",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "sdpMid": {
+          "type": "string",
+          "description": "SDP media stream identification tag.",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "sdpMLineIndex": {
+          "type": "number",
+          "description": "SDP media line index."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the candidate was created."
+        }
+      },
+      "required": [
+        "user1Uid",
+        "user2Uid",
+        "senderUid",
+        "sessionNonce",
+        "candidate",
+        "sdpMid",
+        "sdpMLineIndex",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -277,6 +448,14 @@
     "/calls/{callId}/candidates/{candidateId}": {
       "schema": { "$ref": "#/entities/IceCandidate" },
       "description": "WebRTC ICE candidates subcollection under /calls/{callId}."
+    },
+    "/walkie/{roomId}": {
+      "schema": { "$ref": "#/entities/WalkieRoom" },
+      "description": "Live Push-to-Talk (Walkie-Talkie) signaling rooms accessible strictly to user1Uid and user2Uid."
+    },
+    "/walkie/{roomId}/candidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/WalkieCandidate" },
+      "description": "WebRTC ICE candidates subcollection under /walkie/{roomId}."
     }
   }
 }

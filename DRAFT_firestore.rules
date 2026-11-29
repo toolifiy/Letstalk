@@ -194,6 +194,130 @@ service cloud.firestore {
       return callDoc.callerUid == request.auth.uid || callDoc.calleeUid == request.auth.uid;
     }
 
+    // Validation Blueprint: WalkieRoom (/walkie/{roomId})
+    function isValidWalkieRoom(data, roomIdParam) {
+      return data.keys().hasAll([
+          'user1Uid',
+          'user2Uid',
+          'user1Username',
+          'user2Username',
+          'user1Active',
+          'user2Active',
+          'user1Talking',
+          'user2Talking',
+          'offerNonce',
+          'answerNonce',
+          'user2SessionId',
+          'offerSdp',
+          'answerSdp',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'user1Uid',
+          'user2Uid',
+          'user1Username',
+          'user2Username',
+          'user1Active',
+          'user2Active',
+          'user1Talking',
+          'user2Talking',
+          'offerNonce',
+          'answerNonce',
+          'user2SessionId',
+          'offerSdp',
+          'answerSdp',
+          'updatedAt'
+        ])
+        && data.user1Uid is string
+        && data.user1Uid.size() >= 1
+        && data.user1Uid.size() <= 128
+        && data.user1Uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.user2Uid is string
+        && data.user2Uid.size() >= 1
+        && data.user2Uid.size() <= 128
+        && data.user2Uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.user1Uid != data.user2Uid
+        && roomIdParam == data.user1Uid + '_' + data.user2Uid
+        && data.user1Username is string
+        && data.user1Username.size() >= 3
+        && data.user1Username.size() <= 20
+        && data.user1Username.matches('^[a-z0-9_]{3,20}$')
+        && data.user2Username is string
+        && data.user2Username.size() >= 3
+        && data.user2Username.size() <= 20
+        && data.user2Username.matches('^[a-z0-9_]{3,20}$')
+        && data.user1Active is bool
+        && data.user2Active is bool
+        && data.user1Talking is bool
+        && data.user2Talking is bool
+        && data.offerNonce is string
+        && data.offerNonce.size() <= 64
+        && data.offerNonce.matches('^[a-zA-Z0-9_\\-]*$')
+        && data.answerNonce is string
+        && data.answerNonce.size() <= 64
+        && data.answerNonce.matches('^[a-zA-Z0-9_\\-]*$')
+        && data.user2SessionId is string
+        && data.user2SessionId.size() <= 64
+        && data.user2SessionId.matches('^[a-zA-Z0-9_\\-]*$')
+        && data.offerSdp is string
+        && data.offerSdp.size() <= 65536
+        && data.answerSdp is string
+        && data.answerSdp.size() <= 65536
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: WalkieCandidate (/walkie/{roomId}/candidates/{candidateId})
+    function isValidWalkieCandidate(data) {
+      return data.keys().hasAll([
+          'user1Uid',
+          'user2Uid',
+          'senderUid',
+          'sessionNonce',
+          'candidate',
+          'sdpMid',
+          'sdpMLineIndex',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'user1Uid',
+          'user2Uid',
+          'senderUid',
+          'sessionNonce',
+          'candidate',
+          'sdpMid',
+          'sdpMLineIndex',
+          'createdAt'
+        ])
+        && data.user1Uid is string
+        && data.user1Uid.size() >= 1
+        && data.user1Uid.size() <= 128
+        && data.user1Uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.user2Uid is string
+        && data.user2Uid.size() >= 1
+        && data.user2Uid.size() <= 128
+        && data.user2Uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.senderUid is string
+        && data.senderUid.size() >= 1
+        && data.senderUid.size() <= 128
+        && data.senderUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.senderUid == request.auth.uid
+        && (data.senderUid == data.user1Uid || data.senderUid == data.user2Uid)
+        && data.sessionNonce is string
+        && data.sessionNonce.size() >= 1
+        && data.sessionNonce.size() <= 64
+        && data.sessionNonce.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.candidate is string
+        && data.candidate.size() >= 1
+        && data.candidate.size() <= 2000
+        && data.sdpMid is string
+        && data.sdpMid.size() >= 0
+        && data.sdpMid.size() <= 64
+        && data.sdpMLineIndex is number
+        && data.sdpMLineIndex >= 0
+        && data.sdpMLineIndex <= 32
+        && data.createdAt is timestamp;
+    }
+
     // =====================================================================
     // 1. GLOBAL UNIQUE @USERNAME REGISTRY (/usernames/{username})
     // =====================================================================
@@ -383,6 +507,95 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/calls/$(callId))
           && get(/databases/$(database)/documents/calls/$(callId)).data.callerUid == incoming().callerUid
           && get(/databases/$(database)/documents/calls/$(callId)).data.calleeUid == incoming().calleeUid;
+
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+
+    // =====================================================================
+    // 6. WALKIE-TALKIE PUSH-TO-TALK ROOMS (/walkie/{roomId})
+    // =====================================================================
+    match /walkie/{roomId} {
+      allow get: if isSignedIn()
+        && isValidId(roomId)
+        && (
+          resource == null
+          || existing().user1Uid == request.auth.uid
+          || existing().user2Uid == request.auth.uid
+        );
+
+      allow list: if isSignedIn()
+        && (existing().user1Uid == request.auth.uid || existing().user2Uid == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(roomId)
+        && isValidWalkieRoom(incoming(), roomId)
+        && (incoming().user1Uid == request.auth.uid || incoming().user2Uid == request.auth.uid)
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/usernames/$(incoming().user1Username))
+        && get(/databases/$(database)/documents/usernames/$(incoming().user1Username)).data.uid == incoming().user1Uid
+        && exists(/databases/$(database)/documents/usernames/$(incoming().user2Username))
+        && get(/databases/$(database)/documents/usernames/$(incoming().user2Username)).data.uid == incoming().user2Uid;
+
+      allow update: if isVerifiedUser()
+        && isValidId(roomId)
+        && isValidWalkieRoom(incoming(), roomId)
+        && incoming().user1Uid == existing().user1Uid
+        && incoming().user2Uid == existing().user2Uid
+        && incoming().user1Username == existing().user1Username
+        && incoming().user2Username == existing().user2Username
+        && incoming().updatedAt == request.time
+        && (
+          (
+            existing().user1Uid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'user1Active',
+              'user1Talking',
+              'offerSdp',
+              'offerNonce',
+              'answerSdp',
+              'answerNonce',
+              'updatedAt'
+            ])
+          )
+          ||
+          (
+            existing().user2Uid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'user2Active',
+              'user2Talking',
+              'user2SessionId',
+              'answerSdp',
+              'answerNonce',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+
+      match /candidates/{candidateId} {
+        allow get: if isSignedIn()
+          && isValidId(roomId)
+          && isValidId(candidateId)
+          && exists(/databases/$(database)/documents/walkie/$(roomId))
+          && (
+            get(/databases/$(database)/documents/walkie/$(roomId)).data.user1Uid == request.auth.uid
+            || get(/databases/$(database)/documents/walkie/$(roomId)).data.user2Uid == request.auth.uid
+          );
+
+        allow list: if isSignedIn()
+          && (existing().user1Uid == request.auth.uid || existing().user2Uid == request.auth.uid);
+
+        allow create: if isVerifiedUser()
+          && isValidId(roomId)
+          && isValidId(candidateId)
+          && isValidWalkieCandidate(incoming())
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/walkie/$(roomId))
+          && get(/databases/$(database)/documents/walkie/$(roomId)).data.user1Uid == incoming().user1Uid
+          && get(/databases/$(database)/documents/walkie/$(roomId)).data.user2Uid == incoming().user2Uid;
 
         allow update: if false;
         allow delete: if false;

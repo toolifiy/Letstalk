@@ -72,13 +72,15 @@ import {
   Star,
   Pencil,
   Copy,
+  Radio,
 } from 'lucide-react';
 
-type BottomTab = 'home' | 'profile' | 'contacts' | 'chat';
+type BottomTab = 'home' | 'profile' | 'contacts' | 'talkie' | 'chat';
 type ActiveScreen =
   | 'main'
   | 'add-contact'
   | 'contact-detail'
+  | 'walkie-talkie'
   | 'incoming'
   | 'audio-call'
   | 'video-call'
@@ -581,6 +583,7 @@ function LetsTalkAppContent() {
   const [usernameDraft, setUsernameDraft] = useState('');
   const [usernameSavedSuccess, setUsernameSavedSuccess] = useState(false);
   const [showLogoutConfirmModal, setShowLogoutConfirmModal] = useState(false);
+  const [showClearHistoryConfirmModal, setShowClearHistoryConfirmModal] = useState(false);
 
   // Navigation: Home | Profile | Contacts | Chat
   const [activeTab, setActiveTab] = useState<BottomTab>('home');
@@ -612,6 +615,7 @@ function LetsTalkAppContent() {
   const [activeChatContact, setActiveChatContact] = useState<ContactItem | null>(null);
   const [chatInputText, setChatInputText] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const chatTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const [appNotifications, setAppNotifications] = useState<AppNotification[]>(() =>
     loadAppNotifications()
@@ -686,6 +690,41 @@ function LetsTalkAppContent() {
   const pendingRemoteCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
   const handledCallIdsRef = useRef<Set<string>>(new Set());
   const endActiveCallRef = useRef<() => void>(() => {});
+
+  // Walkie-Talkie (Push-to-Talk) live WebRTC P2P state & isolated refs
+  const [walkiePartner, setWalkiePartner] = useState<ContactItem | null>(null);
+  const [walkieStatus, setWalkieStatus] = useState<
+    'idle' | 'connecting' | 'waiting' | 'connected' | 'error'
+  >('idle');
+  const [walkieError, setWalkieError] = useState<string | null>(null);
+  const [isSelfHoldingPtt, setIsSelfHoldingPtt] = useState(false);
+  const [isPartnerHoldingPtt, setIsPartnerHoldingPtt] = useState(false);
+  const [isWalkieSpeakerOn, setIsWalkieSpeakerOn] = useState(true);
+  const [activeWalkiePeers, setActiveWalkiePeers] = useState<Record<string, boolean>>({});
+
+  const walkiePcRef = useRef<RTCPeerConnection | null>(null);
+  const walkieDataChannelRef = useRef<RTCDataChannel | null>(null);
+  const walkieLocalStreamRef = useRef<MediaStream | null>(null);
+  const walkieRemoteStreamRef = useRef<MediaStream | null>(null);
+  const walkieAudioRef = useRef<HTMLAudioElement | null>(null);
+  const walkieRoomUnsubRef = useRef<(() => void) | null>(null);
+  const walkieCandidatesUnsubRef = useRef<(() => void) | null>(null);
+  const walkiePendingRemoteIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const walkieActiveOfferNonceRef = useRef<string>('');
+  const walkieLastAnsweredNonceRef = useRef<string>('');
+  const walkieLastSeenUser2SessionRef = useRef<string>('');
+  const walkieSelfHoldingRef = useRef<boolean>(false);
+  const walkieSpeakerOnRef = useRef<boolean>(true);
+  const walkieRoomMetaRef = useRef<{
+    roomId: string;
+    isUser1: boolean;
+    user1Uid: string;
+    user2Uid: string;
+    user1Username: string;
+    user2Username: string;
+    sessionId: string;
+  } | null>(null);
+  const leaveWalkieRoomRef = useRef<() => void>(() => {});
 
   // 1. Listen to Firebase Auth state & load user's cloud @username profile + contacts
   useEffect(() => {
@@ -1046,6 +1085,56 @@ function LetsTalkAppContent() {
       osc2.stop(now + duration);
     } catch {
       // Ignore audio errors if blocked
+    }
+  };
+
+  const ensureAudioContext = (): AudioContext | null => {
+    try {
+      const AudioContextClass =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioContextClass) return null;
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioContextClass();
+      }
+      if (audioCtxRef.current.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
+      return audioCtxRef.current;
+    } catch {
+      return null;
+    }
+  };
+
+  const playWalkieBeep = (kind: 'start' | 'stop') => {
+    try {
+      const ctx = ensureAudioContext();
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      if (kind === 'start') {
+        osc.frequency.setValueAtTime(880, now);
+        osc.frequency.exponentialRampToValueAtTime(1320, now + 0.065);
+        gain.gain.setValueAtTime(0.06, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.08);
+      } else {
+        osc.frequency.setValueAtTime(980, now);
+        osc.frequency.exponentialRampToValueAtTime(640, now + 0.055);
+        gain.gain.setValueAtTime(0.05, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.07);
+      }
+    } catch {
+      // Ignore audio errors
     }
   };
 
@@ -2403,8 +2492,8 @@ function LetsTalkAppContent() {
           avatarColor: 'bg-[#0066FF]',
         });
 
-  const handleSendChatMessage = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSendChatMessage = (e?: React.FormEvent) => {
+    e?.preventDefault();
     const trimmed = chatInputText.trim();
     if (!trimmed) return;
 
@@ -2423,6 +2512,9 @@ function LetsTalkAppContent() {
       [uname]: [...(prev[uname] || []), myMsg],
     }));
     setChatInputText('');
+    if (chatTextareaRef.current) {
+      chatTextareaRef.current.style.height = 'auto';
+    }
   };
 
   const handleFileShareChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -2631,6 +2723,637 @@ function LetsTalkAppContent() {
     return 0;
   });
 
+  // Listen to active Walkie-Talkie rooms so Talkie tab highlights friends currently waiting live
+  useEffect(() => {
+    if (!firebaseUser) {
+      setActiveWalkiePeers({});
+      return;
+    }
+
+    const peersAsUser1: Record<string, boolean> = {};
+    const peersAsUser2: Record<string, boolean> = {};
+
+    const syncCombinedPeers = () => {
+      setActiveWalkiePeers({ ...peersAsUser1, ...peersAsUser2 });
+    };
+
+    const q1 = query(collection(db, 'walkie'), where('user1Uid', '==', firebaseUser.uid));
+    const q2 = query(collection(db, 'walkie'), where('user2Uid', '==', firebaseUser.uid));
+
+    const unsub1 = onSnapshot(
+      q1,
+      (snap) => {
+        Object.keys(peersAsUser1).forEach((k) => delete peersAsUser1[k]);
+        snap.docs.forEach((d) => {
+          const data = d.data();
+          const partnerUname = sanitizeUsername(String(data.user2Username || ''));
+          if (partnerUname && data.user2Active === true) {
+            peersAsUser1[partnerUname] = true;
+          }
+        });
+        syncCombinedPeers();
+      },
+      () => {
+        // Ignore transient presence errors
+      }
+    );
+
+    const unsub2 = onSnapshot(
+      q2,
+      (snap) => {
+        Object.keys(peersAsUser2).forEach((k) => delete peersAsUser2[k]);
+        snap.docs.forEach((d) => {
+          const data = d.data();
+          const partnerUname = sanitizeUsername(String(data.user1Username || ''));
+          if (partnerUname && data.user1Active === true) {
+            peersAsUser2[partnerUname] = true;
+          }
+        });
+        syncCombinedPeers();
+      },
+      () => {
+        // Ignore transient presence errors
+      }
+    );
+
+    return () => {
+      unsub1();
+      unsub2();
+    };
+  }, [firebaseUser]);
+
+  // Keep Walkie-Talkie speaker state synchronized with hidden audio element
+  useEffect(() => {
+    walkieSpeakerOnRef.current = isWalkieSpeakerOn;
+    if (walkieAudioRef.current) {
+      walkieAudioRef.current.muted = !isWalkieSpeakerOn;
+      walkieAudioRef.current.volume = 1.0;
+    }
+  }, [isWalkieSpeakerOn]);
+
+  // Cleanly tear down active Walkie-Talkie room, release microphone, and mark inactive in Firestore
+  const leaveWalkieRoom = () => {
+    walkieSelfHoldingRef.current = false;
+    setIsSelfHoldingPtt(false);
+    setIsPartnerHoldingPtt(false);
+
+    const meta = walkieRoomMetaRef.current;
+    walkieRoomMetaRef.current = null;
+
+    if (meta && firebaseUser) {
+      const inactivePayload = meta.isUser1
+        ? { user1Active: false, user1Talking: false, updatedAt: serverTimestamp() }
+        : { user2Active: false, user2Talking: false, updatedAt: serverTimestamp() };
+      updateDoc(doc(db, 'walkie', meta.roomId), inactivePayload).catch(() => {});
+    }
+
+    if (walkieRoomUnsubRef.current) {
+      walkieRoomUnsubRef.current();
+      walkieRoomUnsubRef.current = null;
+    }
+    if (walkieCandidatesUnsubRef.current) {
+      walkieCandidatesUnsubRef.current();
+      walkieCandidatesUnsubRef.current = null;
+    }
+    if (walkieDataChannelRef.current) {
+      try {
+        walkieDataChannelRef.current.close();
+      } catch {
+        // Ignore close error
+      }
+      walkieDataChannelRef.current = null;
+    }
+    if (walkiePcRef.current) {
+      try {
+        walkiePcRef.current.onicecandidate = null;
+        walkiePcRef.current.ontrack = null;
+        walkiePcRef.current.close();
+      } catch {
+        // Ignore close error
+      }
+      walkiePcRef.current = null;
+    }
+    if (walkieLocalStreamRef.current) {
+      walkieLocalStreamRef.current.getTracks().forEach((t) => t.stop());
+      walkieLocalStreamRef.current = null;
+    }
+    walkieRemoteStreamRef.current = null;
+    walkiePendingRemoteIceRef.current = [];
+    walkieActiveOfferNonceRef.current = '';
+    walkieLastAnsweredNonceRef.current = '';
+    walkieLastSeenUser2SessionRef.current = '';
+
+    if (walkieAudioRef.current) {
+      walkieAudioRef.current.srcObject = null;
+    }
+    setWalkieStatus('idle');
+    setWalkieError(null);
+  };
+
+  leaveWalkieRoomRef.current = leaveWalkieRoom;
+
+  // Ensure Walkie-Talkie hardware mic is released on unmount or screen leave
+  useEffect(() => {
+    return () => {
+      leaveWalkieRoomRef.current();
+    };
+  }, []);
+
+  const setupWalkiePeerConnection = (
+    nonce: string,
+    meta: {
+      roomId: string;
+      isUser1: boolean;
+      user1Uid: string;
+      user2Uid: string;
+      user1Username: string;
+      user2Username: string;
+      sessionId: string;
+    }
+  ): RTCPeerConnection => {
+    if (walkieCandidatesUnsubRef.current) {
+      walkieCandidatesUnsubRef.current();
+      walkieCandidatesUnsubRef.current = null;
+    }
+    if (walkieDataChannelRef.current) {
+      try {
+        walkieDataChannelRef.current.close();
+      } catch {
+        // Ignore close error
+      }
+      walkieDataChannelRef.current = null;
+    }
+    if (walkiePcRef.current) {
+      try {
+        walkiePcRef.current.onicecandidate = null;
+        walkiePcRef.current.ontrack = null;
+        walkiePcRef.current.close();
+      } catch {
+        // Ignore close error
+      }
+      walkiePcRef.current = null;
+    }
+
+    walkiePendingRemoteIceRef.current = [];
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+    walkiePcRef.current = pc;
+
+    if (walkieLocalStreamRef.current) {
+      walkieLocalStreamRef.current.getAudioTracks().forEach((track) => {
+        track.enabled = walkieSelfHoldingRef.current;
+        pc.addTrack(track, walkieLocalStreamRef.current!);
+      });
+    }
+
+    const bindDataChannel = (dc: RTCDataChannel) => {
+      walkieDataChannelRef.current = dc;
+      dc.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(String(event.data || '{}'));
+          if (parsed && parsed.type === 'ptt' && typeof parsed.talking === 'boolean') {
+            setIsPartnerHoldingPtt(parsed.talking);
+          }
+        } catch {
+          // Ignore malformed data channel messages
+        }
+      };
+    };
+
+    if (meta.isUser1) {
+      const dc = pc.createDataChannel('ptt', { ordered: true });
+      bindDataChannel(dc);
+    } else {
+      pc.ondatachannel = (event) => {
+        bindDataChannel(event.channel);
+      };
+    }
+
+    const remoteMedia = new MediaStream();
+    walkieRemoteStreamRef.current = remoteMedia;
+
+    pc.ontrack = (event) => {
+      const incomingStream = event.streams && event.streams[0];
+      if (incomingStream) {
+        incomingStream.getAudioTracks().forEach((track) => {
+          if (!remoteMedia.getTracks().some((t) => t.id === track.id)) {
+            remoteMedia.addTrack(track);
+          }
+        });
+      } else if (event.track.kind === 'audio') {
+        if (!remoteMedia.getTracks().some((t) => t.id === event.track.id)) {
+          remoteMedia.addTrack(event.track);
+        }
+      }
+
+      if (walkieAudioRef.current) {
+        walkieAudioRef.current.srcObject = remoteMedia;
+        walkieAudioRef.current.volume = 1.0;
+        walkieAudioRef.current.muted = !walkieSpeakerOnRef.current;
+        walkieAudioRef.current.play().catch(() => {});
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (walkiePcRef.current !== pc) return;
+      if (pc.connectionState === 'connected') {
+        setWalkieStatus('connected');
+      } else if (pc.connectionState === 'failed') {
+        setWalkieStatus('connecting');
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (walkiePcRef.current !== pc) return;
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        setWalkieStatus('connected');
+      }
+    };
+
+    pc.onicecandidate = (event) => {
+      if (!event.candidate || !firebaseUser) return;
+      if (walkieRoomMetaRef.current?.roomId !== meta.roomId) return;
+      const candStr = event.candidate.candidate || '';
+      if (!candStr) return;
+      const candId = `wkc_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+      setDoc(doc(db, 'walkie', meta.roomId, 'candidates', candId), {
+        user1Uid: meta.user1Uid,
+        user2Uid: meta.user2Uid,
+        senderUid: firebaseUser.uid,
+        sessionNonce: nonce,
+        candidate: candStr.slice(0, 2000),
+        sdpMid: String(event.candidate.sdpMid ?? '').slice(0, 64),
+        sdpMLineIndex:
+          typeof event.candidate.sdpMLineIndex === 'number' ? event.candidate.sdpMLineIndex : 0,
+        createdAt: serverTimestamp(),
+      }).catch(() => {});
+    };
+
+    if (firebaseUser) {
+      const roleField = meta.isUser1 ? 'user1Uid' : 'user2Uid';
+      const candQuery = query(
+        collection(db, 'walkie', meta.roomId, 'candidates'),
+        where(roleField, '==', firebaseUser.uid),
+        where('sessionNonce', '==', nonce)
+      );
+      const seenCandIds = new Set<string>();
+      walkieCandidatesUnsubRef.current = onSnapshot(
+        candQuery,
+        (snapshot) => {
+          snapshot.docChanges().forEach((change) => {
+            if (change.type !== 'added') return;
+            if (seenCandIds.has(change.doc.id)) return;
+            seenCandIds.add(change.doc.id);
+            const d = change.doc.data();
+            if (d.senderUid === firebaseUser.uid) return;
+            const iceInit: RTCIceCandidateInit = {
+              candidate: String(d.candidate || ''),
+              sdpMid: d.sdpMid ? String(d.sdpMid) : undefined,
+              sdpMLineIndex: typeof d.sdpMLineIndex === 'number' ? d.sdpMLineIndex : 0,
+            };
+            if (pc.remoteDescription && pc.remoteDescription.type) {
+              pc.addIceCandidate(new RTCIceCandidate(iceInit)).catch(() => {});
+            } else {
+              walkiePendingRemoteIceRef.current.push(iceInit);
+            }
+          });
+        },
+        () => {
+          // Ignore transient candidate listener errors
+        }
+      );
+    }
+
+    return pc;
+  };
+
+  const openWalkieTalkie = async (contact: ContactItem) => {
+    playTapSound();
+    ensureAudioContext();
+    leaveWalkieRoom();
+
+    setWalkiePartner(contact);
+    setSelectedContact(contact);
+    setIsWalkieSpeakerOn(true);
+    walkieSpeakerOnRef.current = true;
+    setWalkieError(null);
+    setWalkieStatus('connecting');
+    setActiveScreen('walkie-talkie');
+
+    if (!firebaseUser) {
+      setWalkieStatus('error');
+      setWalkieError('Please sign in with Google in Profile to use live Walkie-Talkie.');
+      return;
+    }
+
+    const cleanMyUsername = sanitizeUsername(myUsername);
+    const cleanPartnerUsername = sanitizeUsername(contact.username);
+    if (cleanMyUsername.length < 3 || cleanPartnerUsername.length < 3) {
+      setWalkieStatus('error');
+      setWalkieError('Valid @usernames are required for Walkie-Talkie.');
+      return;
+    }
+
+    try {
+      const partnerSnap = await getDoc(doc(db, 'usernames', cleanPartnerUsername));
+      if (!partnerSnap.exists() || !partnerSnap.data()?.uid) {
+        setWalkieStatus('error');
+        setWalkieError(`@${cleanPartnerUsername} is not registered on LetsTalk yet.`);
+        return;
+      }
+      const partnerUid = String(partnerSnap.data().uid);
+      if (partnerUid === firebaseUser.uid) {
+        setWalkieStatus('error');
+        setWalkieError('Select another user to open a live Walkie-Talkie channel.');
+        return;
+      }
+
+      // Acquire hardware mic immediately but keep track muted until user holds the PTT button
+      let micStream: MediaStream;
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: { ideal: 1 },
+            sampleRate: { ideal: 48000 },
+          },
+          video: false,
+        });
+      } catch {
+        setWalkieStatus('error');
+        setWalkieError('Microphone permission is required for Push-to-Talk voice.');
+        return;
+      }
+
+      micStream.getAudioTracks().forEach((track) => {
+        track.enabled = false;
+      });
+      walkieLocalStreamRef.current = micStream;
+
+      const isUser1 = firebaseUser.uid < partnerUid;
+      const user1Uid = isUser1 ? firebaseUser.uid : partnerUid;
+      const user2Uid = isUser1 ? partnerUid : firebaseUser.uid;
+      const user1Username = isUser1 ? cleanMyUsername : cleanPartnerUsername;
+      const user2Username = isUser1 ? cleanPartnerUsername : cleanMyUsername;
+      const roomId = `${user1Uid}_${user2Uid}`;
+      const mySessionId = `ws_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+      const meta = {
+        roomId,
+        isUser1,
+        user1Uid,
+        user2Uid,
+        user1Username,
+        user2Username,
+        sessionId: mySessionId,
+      };
+      walkieRoomMetaRef.current = meta;
+
+      const roomRef = doc(db, 'walkie', roomId);
+      const existingSnap = await getDoc(roomRef);
+
+      if (walkieRoomMetaRef.current?.roomId !== roomId) {
+        micStream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      const publishUser1Offer = async (docExists: boolean) => {
+        const nonce = `wko_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        walkieActiveOfferNonceRef.current = nonce;
+        const pc = setupWalkiePeerConnection(nonce, meta);
+        const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: false });
+        const tunedOfferSdp = optimizeOpusSdp(offer.sdp || '');
+        await pc.setLocalDescription({ type: 'offer', sdp: tunedOfferSdp });
+
+        if (!docExists) {
+          await setDoc(roomRef, {
+            user1Uid,
+            user2Uid,
+            user1Username,
+            user2Username,
+            user1Active: true,
+            user2Active: false,
+            user1Talking: walkieSelfHoldingRef.current,
+            user2Talking: false,
+            offerNonce: nonce,
+            answerNonce: '',
+            user2SessionId: '',
+            offerSdp: tunedOfferSdp,
+            answerSdp: '',
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await updateDoc(roomRef, {
+            user1Active: true,
+            user1Talking: walkieSelfHoldingRef.current,
+            offerNonce: nonce,
+            answerNonce: '',
+            offerSdp: tunedOfferSdp,
+            answerSdp: '',
+            updatedAt: serverTimestamp(),
+          });
+        }
+      };
+
+      if (isUser1) {
+        if (existingSnap.exists()) {
+          walkieLastSeenUser2SessionRef.current = String(existingSnap.data()?.user2SessionId || '');
+        }
+        await publishUser1Offer(existingSnap.exists());
+      } else {
+        if (!existingSnap.exists()) {
+          await setDoc(roomRef, {
+            user1Uid,
+            user2Uid,
+            user1Username,
+            user2Username,
+            user1Active: false,
+            user2Active: true,
+            user1Talking: false,
+            user2Talking: walkieSelfHoldingRef.current,
+            offerNonce: '',
+            answerNonce: '',
+            user2SessionId: mySessionId,
+            offerSdp: '',
+            answerSdp: '',
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await updateDoc(roomRef, {
+            user2Active: true,
+            user2Talking: walkieSelfHoldingRef.current,
+            user2SessionId: mySessionId,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      walkieRoomUnsubRef.current = onSnapshot(
+        roomRef,
+        async (snap) => {
+          if (!snap.exists()) return;
+          if (walkieRoomMetaRef.current?.roomId !== roomId) return;
+          const data = snap.data();
+
+          const partnerActive = isUser1 ? data.user2Active === true : data.user1Active === true;
+          const partnerTalking = isUser1 ? data.user2Talking === true : data.user1Talking === true;
+          setIsPartnerHoldingPtt(partnerTalking);
+
+          if (!partnerActive) {
+            setWalkieStatus('waiting');
+            return;
+          }
+
+          if (isUser1) {
+            const incomingU2Session = String(data.user2SessionId || '');
+            const pc = walkiePcRef.current;
+            const currentNonce = walkieActiveOfferNonceRef.current;
+
+            // If User 2 rejoined with a new session after an earlier completed handshake, issue fresh offer
+            if (
+              incomingU2Session &&
+              incomingU2Session !== walkieLastSeenUser2SessionRef.current
+            ) {
+              walkieLastSeenUser2SessionRef.current = incomingU2Session;
+              if (!pc || pc.signalingState === 'stable' || data.answerNonce === currentNonce) {
+                setWalkieStatus('connecting');
+                publishUser1Offer(true).catch(() => {});
+                return;
+              }
+            }
+
+            // Apply User 2's SDP answer when it matches our active offer nonce
+            if (
+              data.answerSdp &&
+              data.answerNonce === currentNonce &&
+              pc &&
+              pc.signalingState === 'have-local-offer'
+            ) {
+              try {
+                await pc.setRemoteDescription(
+                  new RTCSessionDescription({ type: 'answer', sdp: String(data.answerSdp) })
+                );
+                const queued = [...walkiePendingRemoteIceRef.current];
+                walkiePendingRemoteIceRef.current = [];
+                for (const ice of queued) {
+                  await pc.addIceCandidate(new RTCIceCandidate(ice)).catch(() => {});
+                }
+              } catch {
+                // Ignore duplicate answer races
+              }
+            }
+          } else {
+            // User 2 answers any new offerNonce published by User 1
+            const incomingOfferNonce = String(data.offerNonce || '');
+            const incomingOfferSdp = String(data.offerSdp || '');
+            if (
+              incomingOfferSdp &&
+              incomingOfferNonce &&
+              incomingOfferNonce !== walkieLastAnsweredNonceRef.current
+            ) {
+              walkieLastAnsweredNonceRef.current = incomingOfferNonce;
+              walkieActiveOfferNonceRef.current = incomingOfferNonce;
+              setWalkieStatus('connecting');
+              try {
+                const pc = setupWalkiePeerConnection(incomingOfferNonce, meta);
+                await pc.setRemoteDescription(
+                  new RTCSessionDescription({ type: 'offer', sdp: incomingOfferSdp })
+                );
+                const queued = [...walkiePendingRemoteIceRef.current];
+                walkiePendingRemoteIceRef.current = [];
+                for (const ice of queued) {
+                  await pc.addIceCandidate(new RTCIceCandidate(ice)).catch(() => {});
+                }
+                const answer = await pc.createAnswer();
+                const tunedAnswerSdp = optimizeOpusSdp(answer.sdp || '');
+                await pc.setLocalDescription({ type: 'answer', sdp: tunedAnswerSdp });
+                await updateDoc(roomRef, {
+                  answerSdp: tunedAnswerSdp,
+                  answerNonce: incomingOfferNonce,
+                  user2Active: true,
+                  user2SessionId: mySessionId,
+                  updatedAt: serverTimestamp(),
+                });
+              } catch {
+                walkieLastAnsweredNonceRef.current = '';
+              }
+            }
+          }
+        },
+        (err) => {
+          handleFirestoreError(err, OperationType.GET, `walkie/${roomId}`);
+        }
+      );
+    } catch (err) {
+      setWalkieStatus('error');
+      setWalkieError('Could not connect Walkie-Talkie channel. Please try again.');
+      handleFirestoreError(err, OperationType.WRITE, 'walkie');
+    }
+  };
+
+  const setWalkiePushToTalkActive = (holding: boolean) => {
+    if (walkieSelfHoldingRef.current === holding) return;
+    walkieSelfHoldingRef.current = holding;
+    setIsSelfHoldingPtt(holding);
+
+    // Ensure mobile audio playback is unlocked on press gesture
+    if (holding) {
+      ensureAudioContext();
+      if (walkieAudioRef.current && walkieAudioRef.current.srcObject) {
+        walkieAudioRef.current.muted = !walkieSpeakerOnRef.current;
+        walkieAudioRef.current.play().catch(() => {});
+      }
+      playWalkieBeep('start');
+    } else {
+      playWalkieBeep('stop');
+    }
+
+    // Enable or mute outgoing WebRTC microphone track immediately
+    if (walkieLocalStreamRef.current) {
+      walkieLocalStreamRef.current.getAudioTracks().forEach((track) => {
+        track.enabled = holding;
+      });
+    }
+
+    // Instant sub-20ms visual notification over P2P DataChannel
+    if (walkieDataChannelRef.current && walkieDataChannelRef.current.readyState === 'open') {
+      try {
+        walkieDataChannelRef.current.send(JSON.stringify({ type: 'ptt', talking: holding }));
+      } catch {
+        // Ignore data channel send error
+      }
+    }
+
+    // Also mirror talking state in Firestore so partner sees live status even before DC opens
+    const meta = walkieRoomMetaRef.current;
+    if (meta && firebaseUser) {
+      const talkPayload = meta.isUser1
+        ? { user1Talking: holding, updatedAt: serverTimestamp() }
+        : { user2Talking: holding, updatedAt: serverTimestamp() };
+      updateDoc(doc(db, 'walkie', meta.roomId), talkPayload).catch(() => {});
+    }
+  };
+
+  // Release Push-to-Talk on blur and auto-leave Walkie room if navigating to any other screen
+  useEffect(() => {
+    if (activeScreen !== 'walkie-talkie') {
+      if (walkieRoomMetaRef.current || walkieLocalStreamRef.current) {
+        leaveWalkieRoomRef.current();
+      }
+      return;
+    }
+    const handleBlur = () => {
+      if (walkieSelfHoldingRef.current) {
+        setWalkiePushToTalkActive(false);
+      }
+    };
+    window.addEventListener('blur', handleBlur);
+    return () => window.removeEventListener('blur', handleBlur);
+  }, [activeScreen]);
+
+  const liveWalkiePeerCount = Object.values(activeWalkiePeers).filter(Boolean).length;
+
   // Filter Contacts & Call History on the Home screen based on the Home Search Bar
   const normalizedHomeSearch = homeHistorySearchQuery.trim().toLowerCase().replace(/^@+/, '');
 
@@ -2732,11 +3455,12 @@ function LetsTalkAppContent() {
             </div>
           </button>
 
-          {/* Desktop Navigation Links: Home | Contacts | Chat | Profile */}
+          {/* Desktop Navigation Links: Home | Contacts | Talkie | Chat | Profile */}
           <nav className="hidden md:flex items-center gap-6 text-sm font-semibold text-slate-600">
             <button
               type="button"
               onClick={() => {
+                if (activeScreen === 'walkie-talkie') leaveWalkieRoom();
                 setActiveScreen('main');
                 setActiveTab('home');
               }}
@@ -2751,6 +3475,7 @@ function LetsTalkAppContent() {
             <button
               type="button"
               onClick={() => {
+                if (activeScreen === 'walkie-talkie') leaveWalkieRoom();
                 setActiveScreen('main');
                 setActiveTab('contacts');
               }}
@@ -2765,6 +3490,26 @@ function LetsTalkAppContent() {
             <button
               type="button"
               onClick={() => {
+                if (activeScreen === 'walkie-talkie') leaveWalkieRoom();
+                setActiveScreen('main');
+                setActiveTab('talkie');
+              }}
+              className={`relative whitespace-nowrap shrink-0 cursor-pointer transition-colors flex items-center gap-1.5 ${
+                (activeScreen === 'main' && activeTab === 'talkie') ||
+                activeScreen === 'walkie-talkie'
+                  ? 'text-[#0066FF]'
+                  : 'hover:text-slate-900'
+              }`}
+            >
+              <span>Talkie</span>
+              {liveWalkiePeerCount > 0 && (
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (activeScreen === 'walkie-talkie') leaveWalkieRoom();
                 setActiveChatContact(null);
                 setActiveScreen('main');
                 setActiveTab('chat');
@@ -2780,6 +3525,7 @@ function LetsTalkAppContent() {
             <button
               type="button"
               onClick={() => {
+                if (activeScreen === 'walkie-talkie') leaveWalkieRoom();
                 setActiveScreen('main');
                 setActiveTab('profile');
               }}
@@ -3307,7 +4053,373 @@ function LetsTalkAppContent() {
           )}
 
           {/* ======================================================
-              3RD TAB: CHAT TAB
+              3RD TAB: WALKIE-TALKIE (PUSH-TO-TALK) TAB
+              Positioned between Contacts and Chat
+             ====================================================== */}
+          {activeScreen === 'main' && activeTab === 'talkie' && (
+            <motion.div
+              key="tab-talkie"
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              className="max-w-2xl mx-auto space-y-4"
+            >
+              <div className="flex items-center justify-between px-1">
+                <div>
+                  <h2 className="text-xl font-extrabold text-[#111827]">Walkie-Talkie</h2>
+                  <p className="text-xs font-medium text-[#526074]">
+                    Tap a contact, press &amp; hold the mic to speak live
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={openAddContactSearchScreen}
+                  className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white text-xs sm:text-sm font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <UserPlus className="w-4 h-4" />
+                  <span>Add Contact</span>
+                </button>
+              </div>
+
+              {contacts.length === 0 ? (
+                <div className="bg-white rounded-[24px] p-10 border border-blue-100 text-center">
+                  <div className="w-16 h-16 mx-auto rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
+                    <Radio className="w-8 h-8" />
+                  </div>
+                  <h3 className="mt-4 text-lg font-extrabold text-[#111827]">
+                    No contacts for Walkie-Talkie yet
+                  </h3>
+                  <p className="mt-1 text-sm text-[#526074]">
+                    Add a friend first, then tap their name here for instant press-and-hold live voice chat.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={openAddContactSearchScreen}
+                    className="mt-4 min-h-[40px] px-4 py-2 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white font-bold text-xs sm:text-sm inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <UserPlus className="w-4 h-4" />
+                    <span>Add Contact</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {sortedContacts.map((contact) => {
+                    const cleanUname = sanitizeUsername(contact.username);
+                    const photoUrl = contactPhotos[cleanUname];
+                    const isPeerLive = !!activeWalkiePeers[cleanUname];
+
+                    return (
+                      <button
+                        key={contact.id}
+                        type="button"
+                        onClick={() => openWalkieTalkie(contact)}
+                        className={`w-full bg-white rounded-[20px] px-4 py-3.5 border transition-colors flex items-center justify-between gap-3 text-left cursor-pointer ${
+                          isPeerLive
+                            ? 'border-emerald-300 bg-emerald-50/30 hover:bg-emerald-50/60'
+                            : 'border-blue-100 hover:bg-[#F8FBFF]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3.5 min-w-0">
+                          <div className="relative shrink-0">
+                            {photoUrl ? (
+                              <img
+                                src={photoUrl}
+                                alt={contact.name}
+                                referrerPolicy="no-referrer"
+                                className="w-12 h-12 rounded-full object-cover border border-blue-100"
+                              />
+                            ) : (
+                              <div
+                                className={`w-12 h-12 rounded-full ${contact.avatarColor} text-white font-bold text-xl flex items-center justify-center`}
+                              >
+                                {contact.initial}
+                              </div>
+                            )}
+                            {isPeerLive && (
+                              <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-500 border-2 border-white animate-pulse" />
+                            )}
+                          </div>
+
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="text-base font-bold text-[#111827] truncate">
+                                {contact.name}
+                              </span>
+                              {isPeerLive && (
+                                <span className="text-[11px] font-extrabold text-emerald-600 shrink-0">
+                                  Live now
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs font-mono font-semibold text-[#0066FF] truncate">
+                              {formatUsername(contact.username)}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div
+                          className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 ${
+                            isPeerLive
+                              ? 'bg-emerald-500 text-white'
+                              : 'bg-[#EBF3FF] text-[#0066FF]'
+                          }`}
+                        >
+                          <Mic className="w-5 h-5" />
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </motion.div>
+          )}
+
+          {/* ======================================================
+              WALKIE-TALKIE PUSH-TO-TALK INTERFACE
+             ====================================================== */}
+          {activeScreen === 'walkie-talkie' && walkiePartner && (() => {
+            const partnerCleanUname = sanitizeUsername(walkiePartner.username);
+            const partnerPhotoUrl = contactPhotos[partnerCleanUname];
+            const isConnected = walkieStatus === 'connected';
+            const isActiveTalk = isSelfHoldingPtt || isPartnerHoldingPtt;
+
+            return (
+              <motion.div
+                key="screen-walkie-talkie"
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -12 }}
+                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                className="max-w-xl mx-auto flex flex-col justify-between min-h-[72vh] py-1 select-none"
+              >
+                <audio ref={walkieAudioRef} autoPlay playsInline className="hidden" />
+
+                {/* Top Partner Bar */}
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        leaveWalkieRoom();
+                        setActiveScreen('main');
+                        setActiveTab('talkie');
+                      }}
+                      aria-label="Back to Walkie-Talkie contacts"
+                      className="min-w-[44px] min-h-[44px] rounded-full bg-white border border-blue-100 hover:bg-blue-50 flex items-center justify-center text-[#0066FF] shrink-0 cursor-pointer"
+                    >
+                      <ArrowLeft className="w-5 h-5" />
+                    </button>
+
+                    {partnerPhotoUrl ? (
+                      <img
+                        src={partnerPhotoUrl}
+                        alt={walkiePartner.name}
+                        referrerPolicy="no-referrer"
+                        className="w-11 h-11 rounded-full object-cover border border-blue-100 shrink-0"
+                      />
+                    ) : (
+                      <div
+                        className={`w-11 h-11 rounded-full ${walkiePartner.avatarColor} text-white font-bold text-lg flex items-center justify-center shrink-0`}
+                      >
+                        {walkiePartner.initial}
+                      </div>
+                    )}
+
+                    <div className="min-w-0">
+                      <h2 className="text-base sm:text-lg font-extrabold text-[#111827] truncate">
+                        {walkiePartner.name}
+                      </h2>
+                      <div className="text-xs font-mono font-semibold text-[#0066FF] truncate">
+                        {formatUsername(walkiePartner.username)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playTapSound();
+                      setIsWalkieSpeakerOn((prev) => !prev);
+                    }}
+                    title={isWalkieSpeakerOn ? 'Mute incoming voice' : 'Unmute incoming voice'}
+                    aria-label={isWalkieSpeakerOn ? 'Mute incoming voice' : 'Unmute incoming voice'}
+                    className={`min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                      isWalkieSpeakerOn
+                        ? 'bg-[#EBF3FF] text-[#0066FF] border border-blue-200'
+                        : 'bg-rose-50 text-rose-600 border border-rose-200'
+                    }`}
+                  >
+                    {isWalkieSpeakerOn ? (
+                      <Volume2 className="w-5 h-5" />
+                    ) : (
+                      <VolumeX className="w-5 h-5" />
+                    )}
+                  </button>
+                </div>
+
+                {/* Center Big Round Push-to-Talk Mic Interface */}
+                <div className="flex-1 flex flex-col items-center justify-center py-8 text-center">
+                  {/* Live Status Text */}
+                  <div className="mb-8 min-h-[28px] flex items-center justify-center gap-2">
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full ${
+                        walkieStatus === 'error'
+                          ? 'bg-rose-500'
+                          : isSelfHoldingPtt
+                          ? 'bg-[#0066FF] animate-ping'
+                          : isPartnerHoldingPtt
+                          ? 'bg-emerald-500 animate-ping'
+                          : isConnected
+                          ? 'bg-emerald-500'
+                          : 'bg-amber-400 animate-pulse'
+                      }`}
+                    />
+                    <span
+                      className={`text-sm font-extrabold tracking-tight ${
+                        walkieStatus === 'error'
+                          ? 'text-rose-600'
+                          : isSelfHoldingPtt
+                          ? 'text-[#0066FF]'
+                          : isPartnerHoldingPtt
+                          ? 'text-emerald-600'
+                          : isConnected
+                          ? 'text-[#111827]'
+                          : 'text-[#526074]'
+                      }`}
+                    >
+                      {walkieStatus === 'error'
+                        ? walkieError || 'Channel unavailable'
+                        : isSelfHoldingPtt && isPartnerHoldingPtt
+                        ? `Live voice active with ${walkiePartner.name}`
+                        : isSelfHoldingPtt
+                        ? isConnected
+                          ? 'Speaking live...'
+                          : `Mic on • Waiting for ${walkiePartner.name}`
+                        : isPartnerHoldingPtt
+                        ? `${walkiePartner.name} is talking...`
+                        : isConnected
+                        ? 'Connected • Hold mic to talk'
+                        : walkieStatus === 'waiting'
+                        ? `Waiting for ${walkiePartner.name} to open Talkie...`
+                        : 'Connecting Walkie-Talkie...'}
+                    </span>
+                  </div>
+
+                  {/* Huge Circular Press-and-Hold Mic Button */}
+                  <div className="relative flex items-center justify-center">
+                    {/* Outer Sonar Pulse Rings when either side is talking */}
+                    {isActiveTalk && (
+                      <>
+                        <motion.span
+                          initial={{ scale: 0.95, opacity: 0.55 }}
+                          animate={{ scale: 1.42, opacity: 0 }}
+                          transition={{ duration: 1.15, repeat: Infinity, ease: 'easeOut' }}
+                          className={`absolute w-52 h-52 sm:w-56 sm:h-56 rounded-full pointer-events-none ${
+                            isSelfHoldingPtt ? 'bg-[#0066FF]/25' : 'bg-emerald-500/25'
+                          }`}
+                        />
+                        <motion.span
+                          initial={{ scale: 0.95, opacity: 0.45 }}
+                          animate={{ scale: 1.24, opacity: 0 }}
+                          transition={{
+                            duration: 1.15,
+                            repeat: Infinity,
+                            ease: 'easeOut',
+                            delay: 0.35,
+                          }}
+                          className={`absolute w-52 h-52 sm:w-56 sm:h-56 rounded-full pointer-events-none ${
+                            isSelfHoldingPtt ? 'bg-[#0066FF]/30' : 'bg-emerald-500/30'
+                          }`}
+                        />
+                      </>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={walkieStatus === 'error'}
+                      onContextMenu={(e) => e.preventDefault()}
+                      onPointerDown={(e) => {
+                        if (walkieStatus === 'error') return;
+                        e.preventDefault();
+                        try {
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                        } catch {
+                          // Ignore pointer capture errors
+                        }
+                        setWalkiePushToTalkActive(true);
+                      }}
+                      onPointerUp={(e) => {
+                        e.preventDefault();
+                        setWalkiePushToTalkActive(false);
+                      }}
+                      onPointerCancel={() => {
+                        setWalkiePushToTalkActive(false);
+                      }}
+                      aria-label="Press and hold to talk"
+                      className={`relative z-10 w-52 h-52 sm:w-56 sm:h-56 rounded-full flex flex-col items-center justify-center gap-3 touch-none select-none transition-all duration-150 focus:outline-none ${
+                        walkieStatus === 'error'
+                          ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                          : isSelfHoldingPtt
+                          ? 'bg-[#0066FF] text-white scale-95 shadow-[0_0_0_12px_rgba(0,102,255,0.18),0_20px_45px_rgba(0,102,255,0.38)] cursor-grabbing'
+                          : isPartnerHoldingPtt
+                          ? 'bg-emerald-500 text-white shadow-[0_0_0_10px_rgba(16,185,129,0.18),0_18px_40px_rgba(16,185,129,0.3)] cursor-pointer'
+                          : 'bg-gradient-to-b from-[#1A78FF] to-[#0055D4] hover:from-[#0066FF] hover:to-[#004CC2] text-white shadow-[0_18px_42px_rgba(0,102,255,0.28)] cursor-pointer'
+                      }`}
+                    >
+                      <Mic className={`w-16 h-16 transition-transform ${isSelfHoldingPtt ? 'scale-110' : ''}`} />
+                      <span className="text-sm font-extrabold tracking-wider uppercase">
+                        {isSelfHoldingPtt
+                          ? 'Talking...'
+                          : isPartnerHoldingPtt
+                          ? 'Listening'
+                          : 'Hold to Talk'}
+                      </span>
+                    </button>
+                  </div>
+
+                  {/* Subtle Live Voice Bars */}
+                  <div className="mt-9 h-8 flex items-center justify-center gap-1.5">
+                    {[18, 30, 22, 34, 26, 32, 20, 28, 16].map((h, idx) => (
+                      <motion.span
+                        key={idx}
+                        animate={
+                          isActiveTalk
+                            ? { height: [8, h, 10, Math.max(12, h - 6), 8] }
+                            : { height: 6 }
+                        }
+                        transition={
+                          isActiveTalk
+                            ? {
+                                duration: 0.65 + (idx % 3) * 0.14,
+                                repeat: Infinity,
+                                ease: 'easeInOut',
+                              }
+                            : { duration: 0.2 }
+                        }
+                        className={`w-1.5 rounded-full transition-colors ${
+                          isSelfHoldingPtt
+                            ? 'bg-[#0066FF]'
+                            : isPartnerHoldingPtt
+                            ? 'bg-emerald-500'
+                            : 'bg-blue-200'
+                        }`}
+                        style={{ height: 6 }}
+                      />
+                    ))}
+                  </div>
+                </div>
+
+                {/* Bottom Helper Note */}
+                <p className="text-center text-xs font-medium text-[#64748B] px-4 pb-2">
+                  Hold the mic button while speaking and release when done. Both users can press and hold for live voice.
+                </p>
+              </motion.div>
+            );
+          })()}
+
+          {/* ======================================================
+              4TH TAB: CHAT TAB
               First shows the Contacts list; clicking a contact slides in the chat from Right to Left
              ====================================================== */}
           {activeScreen === 'main' && activeTab === 'chat' && (
@@ -3410,7 +4522,7 @@ function LetsTalkAppContent() {
                     animate={{ x: 0 }}
                     exit={{ x: '100%' }}
                     transition={{ type: 'tween', duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
-                    className="fixed inset-0 z-50 bg-white flex flex-col shadow-2xl"
+                    className="fixed inset-0 z-50 h-[100dvh] bg-white flex flex-col shadow-2xl overflow-hidden"
                   >
                     {/* Top App Bar */}
                     <div className="bg-white border-b border-[#E5E7EB] px-3 py-2.5 flex items-center justify-between gap-2 shrink-0">
@@ -3545,13 +4657,8 @@ function LetsTalkAppContent() {
                       )}
                     </div>
 
-                    {/* Bottom Composer Area:
-                        Left side: Single File / Image / Video Share option
-                        Right side: Send button */}
-                    <form
-                      onSubmit={handleSendChatMessage}
-                      className="border-t border-[#E5E7EB] bg-white px-4 pt-2.5 pb-3.5 shrink-0 max-w-2xl w-full mx-auto"
-                    >
+                    {/* Compact Single-Row Bottom Composer Area (No <form>/<input> to suppress Android Chrome autofill bar) */}
+                    <div className="border-t border-[#E5E7EB] bg-white px-2.5 py-2 shrink-0 max-w-2xl w-full mx-auto">
                       <input
                         ref={fileInputRef}
                         type="file"
@@ -3560,48 +4667,68 @@ function LetsTalkAppContent() {
                         className="hidden"
                       />
 
-                      <input
-                        type="text"
-                        value={chatInputText}
-                        onChange={(e) => setChatInputText(e.target.value)}
-                        placeholder="Send message"
-                        className="w-full bg-transparent text-[17px] text-[#202124] placeholder:text-[#80868B] focus:outline-none py-1"
-                      />
+                      <div className="flex items-end gap-2">
+                        {/* Left: Attach File / Image / Video */}
+                        <button
+                          type="button"
+                          onClick={() => fileInputRef.current?.click()}
+                          aria-label="Share file, image, or video"
+                          className="w-10 h-10 rounded-full text-[#5F6368] hover:bg-slate-100 hover:text-[#202124] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                        >
+                          <Paperclip className="w-5 h-5" strokeWidth={2} />
+                        </button>
 
-                      <div className="flex items-center justify-between pt-2">
-                        {/* Left Side: Only 1 single option for File / Image / Video Share */}
-                        <div className="flex items-center">
-                          <button
-                            type="button"
-                            onClick={() => fileInputRef.current?.click()}
-                            aria-label="Share file, image, or video"
-                            className="w-10 h-10 rounded-full text-[#5F6368] hover:bg-slate-100 hover:text-[#202124] flex items-center justify-center transition-colors cursor-pointer"
-                          >
-                            <Paperclip className="w-6 h-6" strokeWidth={2} />
-                          </button>
+                        {/* Middle: Single-row auto-growing message box between Attach and Send */}
+                        <div className="flex-1 min-w-0 bg-[#F4F6F9] focus-within:bg-[#EEF2F7] rounded-[22px] px-3.5 py-2 flex items-center">
+                          <textarea
+                            ref={chatTextareaRef}
+                            rows={1}
+                            value={chatInputText}
+                            onChange={(e) => {
+                              setChatInputText(e.target.value);
+                              e.target.style.height = 'auto';
+                              e.target.style.height = `${Math.min(e.target.scrollHeight, 108)}px`;
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.shiftKey) {
+                                e.preventDefault();
+                                handleSendChatMessage();
+                                e.currentTarget.style.height = 'auto';
+                              }
+                            }}
+                            placeholder="Send message"
+                            autoComplete="off"
+                            autoCorrect="on"
+                            spellCheck={true}
+                            enterKeyHint="send"
+                            inputMode="text"
+                            data-lpignore="true"
+                            data-1p-ignore="true"
+                            data-form-type="other"
+                            className="w-full bg-transparent text-[16px] leading-[22px] text-[#202124] placeholder:text-[#80868B] focus:outline-none resize-none max-h-[108px] overflow-y-auto"
+                          />
                         </div>
 
-                        {/* Right Side: Circular Green Send Button */}
-                        <div className="flex items-center">
-                          <button
-                            type="submit"
-                            aria-label="Send message"
-                            className="w-11 h-11 rounded-full bg-[#1E8E3E] hover:bg-[#188038] active:scale-95 text-white flex items-center justify-center shadow-xs transition-all cursor-pointer"
+                        {/* Right: Circular Green Send Button */}
+                        <button
+                          type="button"
+                          onClick={() => handleSendChatMessage()}
+                          aria-label="Send message"
+                          className="w-10 h-10 rounded-full bg-[#1E8E3E] hover:bg-[#188038] active:scale-95 text-white flex items-center justify-center shrink-0 shadow-xs transition-all cursor-pointer"
+                        >
+                          <svg
+                            width="18"
+                            height="18"
+                            viewBox="0 0 24 24"
+                            fill="currentColor"
+                            aria-hidden="true"
+                            className="translate-x-0.5"
                           >
-                            <svg
-                              width="20"
-                              height="20"
-                              viewBox="0 0 24 24"
-                              fill="currentColor"
-                              aria-hidden="true"
-                              className="translate-x-0.5"
-                            >
-                              <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
-                            </svg>
-                          </button>
-                        </div>
+                            <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
+                          </svg>
+                        </button>
                       </div>
-                    </form>
+                    </div>
                   </motion.div>
                 )}
               </AnimatePresence>
@@ -5157,14 +6284,77 @@ function LetsTalkAppContent() {
         )}
       </AnimatePresence>
 
-      {/* Fixed 4-Tab Bottom Bar: Home | Contacts | Chat | Profile */}
+      {/* ======================================================
+          CLEAR CALL HISTORY CONFIRMATION POPUP MODAL (No / Yes)
+         ====================================================== */}
+      <AnimatePresence>
+        {showClearHistoryConfirmModal && (
+          <motion.div
+            key="clear-history-confirm-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            onClick={() => setShowClearHistoryConfirmModal(false)}
+            className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+          >
+            <motion.div
+              key="clear-history-confirm-card"
+              initial={{ opacity: 0, scale: 0.94, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.94, y: 10 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm bg-white rounded-[26px] border border-blue-100 p-5 shadow-2xl space-y-4 text-center"
+            >
+              <div className="w-12 h-12 mx-auto rounded-full bg-rose-50 border border-rose-100 text-rose-600 flex items-center justify-center">
+                <Clock className="w-6 h-6" />
+              </div>
+
+              <div className="space-y-1">
+                <h3 className="text-lg font-extrabold text-[#111827]">
+                  Clear Call History?
+                </h3>
+                <p className="text-xs font-medium text-[#526074]">
+                  Are you sure you want to delete all call history from your device?
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowClearHistoryConfirmModal(false)}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[#F5F9FF] hover:bg-[#EBF3FF] border border-blue-100 text-[#111827] font-bold text-sm transition-colors cursor-pointer"
+                >
+                  No
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playTapSound();
+                    setCallHistory([]);
+                    saveCallHistory([]);
+                    setShowClearHistoryConfirmModal(false);
+                  }}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-sm flex items-center justify-center transition-colors cursor-pointer"
+                >
+                  Yes
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Fixed 5-Tab Bottom Bar: Home | Contacts | Talkie | Chat | Profile */}
       <nav
         aria-label="Bottom Navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-blue-100 grid grid-cols-4 items-center h-16 px-2"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-blue-100 grid grid-cols-5 items-center h-16 px-1"
       >
         <button
           type="button"
           onClick={() => {
+            if (activeScreen === 'walkie-talkie') leaveWalkieRoom();
             setActiveScreen('main');
             setActiveTab('home');
           }}
@@ -5173,19 +6363,20 @@ function LetsTalkAppContent() {
           }`}
         >
           <Home
-            className={`w-6 h-6 ${
+            className={`w-5 h-5 ${
               activeScreen === 'main' && activeTab === 'home' ? 'fill-[#0066FF]' : ''
             }`}
           />
           <span className="text-[11px] font-bold mt-0.5">Home</span>
           {activeScreen === 'main' && activeTab === 'home' && (
-            <span className="absolute bottom-0 left-5 right-5 h-[3px] rounded-full bg-[#0066FF]" />
+            <span className="absolute bottom-0 left-3 right-3 h-[3px] rounded-full bg-[#0066FF]" />
           )}
         </button>
 
         <button
           type="button"
           onClick={() => {
+            if (activeScreen === 'walkie-talkie') leaveWalkieRoom();
             setActiveScreen('main');
             setActiveTab('contacts');
           }}
@@ -5193,16 +6384,44 @@ function LetsTalkAppContent() {
             activeScreen === 'main' && activeTab === 'contacts' ? 'text-[#0066FF]' : 'text-[#526074]'
           }`}
         >
-          <Users className="w-6 h-6" />
+          <Users className="w-5 h-5" />
           <span className="text-[11px] font-semibold mt-0.5">Contacts</span>
           {activeScreen === 'main' && activeTab === 'contacts' && (
-            <span className="absolute bottom-0 left-5 right-5 h-[3px] rounded-full bg-[#0066FF]" />
+            <span className="absolute bottom-0 left-3 right-3 h-[3px] rounded-full bg-[#0066FF]" />
           )}
         </button>
 
         <button
           type="button"
           onClick={() => {
+            if (activeScreen === 'walkie-talkie') leaveWalkieRoom();
+            setActiveScreen('main');
+            setActiveTab('talkie');
+          }}
+          className={`relative flex flex-col items-center justify-center h-full cursor-pointer ${
+            (activeScreen === 'main' && activeTab === 'talkie') ||
+            activeScreen === 'walkie-talkie'
+              ? 'text-[#0066FF]'
+              : 'text-[#526074]'
+          }`}
+        >
+          <div className="relative">
+            <Radio className="w-5 h-5" />
+            {liveWalkiePeerCount > 0 && (
+              <span className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+            )}
+          </div>
+          <span className="text-[11px] font-semibold mt-0.5">Talkie</span>
+          {((activeScreen === 'main' && activeTab === 'talkie') ||
+            activeScreen === 'walkie-talkie') && (
+            <span className="absolute bottom-0 left-3 right-3 h-[3px] rounded-full bg-[#0066FF]" />
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            if (activeScreen === 'walkie-talkie') leaveWalkieRoom();
             setActiveChatContact(null);
             setActiveScreen('main');
             setActiveTab('chat');
@@ -5211,16 +6430,17 @@ function LetsTalkAppContent() {
             activeScreen === 'main' && activeTab === 'chat' ? 'text-[#0066FF]' : 'text-[#526074]'
           }`}
         >
-          <MessageSquare className="w-6 h-6" />
+          <MessageSquare className="w-5 h-5" />
           <span className="text-[11px] font-semibold mt-0.5">Chat</span>
           {activeScreen === 'main' && activeTab === 'chat' && (
-            <span className="absolute bottom-0 left-5 right-5 h-[3px] rounded-full bg-[#0066FF]" />
+            <span className="absolute bottom-0 left-3 right-3 h-[3px] rounded-full bg-[#0066FF]" />
           )}
         </button>
 
         <button
           type="button"
           onClick={() => {
+            if (activeScreen === 'walkie-talkie') leaveWalkieRoom();
             setActiveScreen('main');
             setActiveTab('profile');
           }}
@@ -5229,13 +6449,13 @@ function LetsTalkAppContent() {
           }`}
         >
           <User
-            className={`w-6 h-6 ${
+            className={`w-5 h-5 ${
               activeScreen === 'main' && activeTab === 'profile' ? 'fill-[#0066FF]' : ''
             }`}
           />
           <span className="text-[11px] font-semibold mt-0.5">Profile</span>
           {activeScreen === 'main' && activeTab === 'profile' && (
-            <span className="absolute bottom-0 left-5 right-5 h-[3px] rounded-full bg-[#0066FF]" />
+            <span className="absolute bottom-0 left-3 right-3 h-[3px] rounded-full bg-[#0066FF]" />
           )}
         </button>
       </nav>

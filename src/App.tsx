@@ -178,9 +178,43 @@ function buildRtcConfig(): RTCConfiguration {
 
 const RTC_CONFIG: RTCConfiguration = buildRtcConfig();
 
-// Tune Opus codec SDP for natural fullband 48kHz voice without packet overload or 2-4s queueing delay:
-// 20ms standard WebRTC frames, In-Band FEC packet-loss recovery, 40kbps fullband mono voice, no choppy DTX.
-function optimizeOpusSdp(sdp: string): string {
+type AdaptiveCallProfile = 'hd' | 'ultralite';
+
+interface NetworkConnectionLike {
+  effectiveType?: string;
+  downlink?: number;
+  rtt?: number;
+  saveData?: boolean;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
+}
+
+function getBrowserNetworkConnection(): NetworkConnectionLike | undefined {
+  if (typeof navigator === 'undefined') return undefined;
+  const nav = navigator as Navigator & {
+    connection?: NetworkConnectionLike;
+    mozConnection?: NetworkConnectionLike;
+    webkitConnection?: NetworkConnectionLike;
+  };
+  return nav.connection || nav.mozConnection || nav.webkitConnection;
+}
+
+// Detect whether the local device is currently on a slow/constrained mobile link (2G, weak 3G, high RTT, or Data Saver)
+function isDeviceNetworkSlow(): boolean {
+  const conn = getBrowserNetworkConnection();
+  if (!conn) return false;
+  if (conn.saveData === true) return true;
+  const eff = (conn.effectiveType || '').toLowerCase();
+  if (eff === 'slow-2g' || eff === '2g' || eff === '3g') return true;
+  if (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 0.75) return true;
+  if (typeof conn.rtt === 'number' && conn.rtt > 350) return true;
+  return false;
+}
+
+// Dual-Profile Opus SDP tuning:
+// - Normal HD (fast internet): 40kbps fullband 48kHz voice, 20ms frames, In-Band FEC, smooth continuous audio (dtx=0)
+// - Ultra-Lite (slow 2G/3G): 16kbps resilient voice, 20ms frames, In-Band FEC, DTX silence saving (dtx=1; usedtx=1)
+function optimizeOpusSdp(sdp: string, ultraLite = false): string {
   if (!sdp) return sdp;
   try {
     const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
@@ -209,15 +243,26 @@ function optimizeOpusSdp(sdp: string): string {
 
     if (!opusPayloadType || audioSectionStart === -1) return sdp;
 
-    const desiredParams: Record<string, string> = {
-      minptime: '20',
-      useinbandfec: '1',
-      maxaveragebitrate: '40000',
-      maxplaybackrate: '48000',
-      stereo: '0',
-      'sprop-stereo': '0',
-      dtx: '0',
-    };
+    const desiredParams: Record<string, string> = ultraLite
+      ? {
+          minptime: '20',
+          useinbandfec: '1',
+          maxaveragebitrate: '16000',
+          maxplaybackrate: '48000',
+          stereo: '0',
+          'sprop-stereo': '0',
+          dtx: '1',
+          usedtx: '1',
+        }
+      : {
+          minptime: '20',
+          useinbandfec: '1',
+          maxaveragebitrate: '40000',
+          maxplaybackrate: '48000',
+          stereo: '0',
+          'sprop-stereo': '0',
+          dtx: '0',
+        };
 
     const fmtpPrefix = `a=fmtp:${opusPayloadType} `;
     const fmtpIndex = lines.findIndex(
@@ -235,6 +280,9 @@ function optimizeOpusSdp(sdp: string): string {
           paramMap.set(trimmed.slice(0, eqIdx).trim(), trimmed.slice(eqIdx + 1).trim());
         }
       });
+      if (!ultraLite) {
+        paramMap.delete('usedtx');
+      }
       Object.entries(desiredParams).forEach(([k, v]) => paramMap.set(k, v));
       const merged = Array.from(paramMap.entries())
         .map(([k, v]) => `${k}=${v}`)
@@ -259,26 +307,245 @@ function configureReceiverJitterBuffer(_receiver: RTCRtpReceiver | undefined) {
   // Intentionally left to native WebRTC NetEQ hardware clock
 }
 
-// Cap video sender bitrate during video calls so video never starves audio; leave audio sender untouched
-async function applyOptimalSenderParameters(
+// Dynamically switch audio & video sender bitrates ONLY on HD <-> Ultra-Lite transitions (never spams setParameters)
+async function applyAdaptiveCallProfile(
   pc: RTCPeerConnection,
-  options?: { videoMaxBitrate?: number }
+  profile: AdaptiveCallProfile
 ) {
-  const videoMaxBitrate = options?.videoMaxBitrate ?? 450000;
+  const isUltraLite = profile === 'ultralite';
+  const audioMaxBitrate = isUltraLite ? 16000 : 40000;
+  const videoMaxBitrate = isUltraLite ? 90000 : 450000;
+  const videoMaxFramerate = isUltraLite ? 12 : 24;
+  const videoScaleDown = isUltraLite ? 2 : 1;
 
   for (const sender of pc.getSenders()) {
-    if (!sender.track || sender.track.kind !== 'video') continue;
+    if (!sender.track) continue;
     try {
       const params = sender.getParameters();
       if (!params.encodings || params.encodings.length === 0) {
         params.encodings = [{}];
       }
-      params.encodings[0].maxBitrate = videoMaxBitrate;
-      await sender.setParameters(params);
+      const enc = params.encodings[0] as RTCRtpEncodingParameters & {
+        priority?: 'very-low' | 'low' | 'medium' | 'high';
+        networkPriority?: 'very-low' | 'low' | 'medium' | 'high';
+      };
+
+      if (sender.track.kind === 'audio') {
+        enc.maxBitrate = audioMaxBitrate;
+        enc.priority = 'high';
+        enc.networkPriority = 'high';
+        try {
+          await sender.setParameters(params);
+        } catch {
+          // Fallback without optional priority fields for Safari/older mobile browsers
+          const fallbackParams = sender.getParameters();
+          if (!fallbackParams.encodings || fallbackParams.encodings.length === 0) {
+            fallbackParams.encodings = [{}];
+          }
+          fallbackParams.encodings[0].maxBitrate = audioMaxBitrate;
+          await sender.setParameters(fallbackParams);
+        }
+      } else if (sender.track.kind === 'video') {
+        enc.maxBitrate = videoMaxBitrate;
+        enc.maxFramerate = videoMaxFramerate;
+        enc.scaleResolutionDownBy = videoScaleDown;
+        enc.priority = isUltraLite ? 'low' : 'medium';
+        enc.networkPriority = 'low';
+        try {
+          await sender.setParameters(params);
+        } catch {
+          const fallbackParams = sender.getParameters();
+          if (!fallbackParams.encodings || fallbackParams.encodings.length === 0) {
+            fallbackParams.encodings = [{}];
+          }
+          fallbackParams.encodings[0].maxBitrate = videoMaxBitrate;
+          fallbackParams.encodings[0].maxFramerate = videoMaxFramerate;
+          fallbackParams.encodings[0].scaleResolutionDownBy = videoScaleDown;
+          await sender.setParameters(fallbackParams);
+        }
+      }
     } catch {
-      // Ignore if browser rejects optional video sender parameters
+      // Ignore if peer connection is closed or browser rejects optional sender parameters
     }
   }
+}
+
+// Dual-Side Auto-Adaptive Engine: monitors BOTH local & remote network health via WebRTC getStats() + navigator.connection.
+// Drops immediately to Ultra-Lite Low-Data mode when either side weakens; returns smoothly to HD after 3 clean checks.
+function attachAdaptiveNetworkMonitor(
+  pc: RTCPeerConnection,
+  onProfileChange?: (profile: AdaptiveCallProfile) => void
+): () => void {
+  let activeProfile: AdaptiveCallProfile = isDeviceNetworkSlow() ? 'ultralite' : 'hd';
+  let cleanStreak = 0;
+  let stopped = false;
+
+  let prevInboundLost = 0;
+  let prevInboundReceived = 0;
+  let prevRemoteLost = 0;
+  let prevRemoteSent = 0;
+  let hasBaseline = false;
+
+  const shiftProfile = (nextProfile: AdaptiveCallProfile, forceApply = false) => {
+    if (stopped || pc.connectionState === 'closed') return;
+    if (!forceApply && nextProfile === activeProfile) return;
+    activeProfile = nextProfile;
+    void applyAdaptiveCallProfile(pc, nextProfile);
+    onProfileChange?.(nextProfile);
+  };
+
+  // Apply initial profile immediately
+  onProfileChange?.(activeProfile);
+  void applyAdaptiveCallProfile(pc, activeProfile);
+
+  const evaluateStats = async () => {
+    if (stopped || pc.connectionState === 'closed') return;
+
+    const localSlow = isDeviceNetworkSlow();
+    if (localSlow || pc.iceConnectionState === 'disconnected') {
+      cleanStreak = 0;
+      shiftProfile('ultralite');
+      return;
+    }
+
+    if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') {
+      return;
+    }
+
+    try {
+      const stats = await pc.getStats();
+      if (stopped || pc.signalingState === 'closed') return;
+
+      let inboundLost = 0;
+      let inboundReceived = 0;
+      let inboundJitter = 0;
+
+      let remoteLost = 0;
+      let remoteJitter = 0;
+      let remoteRtt = 0;
+      let outboundSent = 0;
+
+      let pairRtt = 0;
+      let availableOutgoingBitrate = 0;
+
+      stats.forEach((report) => {
+        const r = report as Record<string, unknown>;
+        const kind = r.kind || r.mediaType;
+
+        if (report.type === 'inbound-rtp' && kind === 'audio') {
+          if (typeof r.packetsLost === 'number') inboundLost += Math.max(0, r.packetsLost);
+          if (typeof r.packetsReceived === 'number') inboundReceived += Math.max(0, r.packetsReceived);
+          if (typeof r.jitter === 'number') inboundJitter = Math.max(inboundJitter, r.jitter);
+        } else if (report.type === 'outbound-rtp' && kind === 'audio') {
+          if (typeof r.packetsSent === 'number') outboundSent += Math.max(0, r.packetsSent);
+        } else if (report.type === 'remote-inbound-rtp' && kind === 'audio') {
+          if (typeof r.packetsLost === 'number') remoteLost += Math.max(0, r.packetsLost);
+          if (typeof r.jitter === 'number') remoteJitter = Math.max(remoteJitter, r.jitter);
+          if (typeof r.roundTripTime === 'number') remoteRtt = Math.max(remoteRtt, r.roundTripTime);
+        } else if (
+          report.type === 'candidate-pair' &&
+          (r.state === 'succeeded' || r.nominated === true)
+        ) {
+          if (typeof r.currentRoundTripTime === 'number' && r.currentRoundTripTime > 0) {
+            pairRtt = Math.max(pairRtt, r.currentRoundTripTime);
+          }
+          if (
+            typeof r.availableOutgoingBitrate === 'number' &&
+            r.availableOutgoingBitrate > 0
+          ) {
+            availableOutgoingBitrate = r.availableOutgoingBitrate;
+          }
+        }
+      });
+
+      let deltaInboundLossRate = 0;
+      let deltaRemoteLossRate = 0;
+
+      if (hasBaseline) {
+        const dInLost = Math.max(0, inboundLost - prevInboundLost);
+        const dInRecv = Math.max(0, inboundReceived - prevInboundReceived);
+        const dInTotal = dInLost + dInRecv;
+        if (dInTotal >= 10) {
+          deltaInboundLossRate = dInLost / dInTotal;
+        }
+
+        const dRemLost = Math.max(0, remoteLost - prevRemoteLost);
+        const dRemSent = Math.max(0, outboundSent - prevRemoteSent);
+        if (dRemSent >= 10) {
+          deltaRemoteLossRate = dRemLost / dRemSent;
+        }
+      }
+
+      prevInboundLost = inboundLost;
+      prevInboundReceived = inboundReceived;
+      prevRemoteLost = remoteLost;
+      prevRemoteSent = outboundSent;
+      hasBaseline = true;
+
+      const worstLoss = Math.max(deltaInboundLossRate, deltaRemoteLossRate);
+      const worstJitter = Math.max(inboundJitter, remoteJitter);
+      const worstRtt = Math.max(pairRtt, remoteRtt);
+
+      const isDegraded =
+        worstLoss > 0.04 ||
+        worstJitter > 0.06 ||
+        worstRtt > 0.35 ||
+        (availableOutgoingBitrate > 0 && availableOutgoingBitrate < 120000);
+
+      const isHealthy =
+        worstLoss < 0.015 &&
+        worstJitter < 0.03 &&
+        (worstRtt === 0 || worstRtt < 0.22) &&
+        (availableOutgoingBitrate === 0 || availableOutgoingBitrate > 220000);
+
+      if (isDegraded) {
+        cleanStreak = 0;
+        shiftProfile('ultralite');
+      } else if (activeProfile === 'ultralite' && isHealthy) {
+        cleanStreak += 1;
+        // Hysteresis: wait for 3 consecutive clean checks (~7.5s) before smoothly upgrading back to HD
+        if (cleanStreak >= 3) {
+          cleanStreak = 0;
+          shiftProfile('hd');
+        }
+      } else if (!isHealthy) {
+        cleanStreak = 0;
+      }
+    } catch {
+      // Ignore transient getStats errors
+    }
+  };
+
+  const handleConnectionChange = () => {
+    if (stopped) return;
+    if (isDeviceNetworkSlow()) {
+      cleanStreak = 0;
+      shiftProfile('ultralite');
+    } else {
+      void evaluateStats();
+    }
+  };
+
+  const conn = getBrowserNetworkConnection();
+  try {
+    conn?.addEventListener?.('change', handleConnectionChange);
+  } catch {
+    // Ignore unsupported NetworkInformation event listeners
+  }
+
+  const intervalId = window.setInterval(() => {
+    void evaluateStats();
+  }, 2500);
+
+  return () => {
+    stopped = true;
+    window.clearInterval(intervalId);
+    try {
+      conn?.removeEventListener?.('change', handleConnectionChange);
+    } catch {
+      // Ignore cleanup errors
+    }
+  };
 }
 
 function formatCallDuration(totalSeconds: number): string {
@@ -792,6 +1059,7 @@ function LetsTalkAppContent() {
     35, 65, 90, 55, 100, 75, 45, 85, 95, 60, 40, 70,
   ]);
   const [mediaNotice, setMediaNotice] = useState<string | null>(null);
+  const [isUltraLiteActive, setIsUltraLiteActive] = useState(false);
 
   // Shared Web Audio & WebRTC Media Refs
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -806,6 +1074,7 @@ function LetsTalkAppContent() {
   const candidatesUnsubRef = useRef<(() => void) | null>(null);
   const micAnalyserTimerRef = useRef<number | null>(null);
   const qosStatsTimerRef = useRef<number | null>(null);
+  const adaptiveMonitorCleanupRef = useRef<(() => void) | null>(null);
   const iceRestartTimerRef = useRef<number | null>(null);
   const remoteSourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const remoteCompressorNodeRef = useRef<DynamicsCompressorNode | null>(null);
@@ -837,6 +1106,7 @@ function LetsTalkAppContent() {
   const walkieAudioRef = useRef<HTMLAudioElement | null>(null);
   const walkieRoomUnsubRef = useRef<(() => void) | null>(null);
   const walkieCandidatesUnsubRef = useRef<(() => void) | null>(null);
+  const walkieAdaptiveCleanupRef = useRef<(() => void) | null>(null);
   const walkiePendingRemoteIceRef = useRef<RTCIceCandidateInit[]>([]);
   const walkieActiveOfferNonceRef = useRef<string>('');
   const walkieLastAnsweredNonceRef = useRef<string>('');
@@ -1504,6 +1774,10 @@ function LetsTalkAppContent() {
       window.clearInterval(qosStatsTimerRef.current);
       qosStatsTimerRef.current = null;
     }
+    if (adaptiveMonitorCleanupRef.current) {
+      adaptiveMonitorCleanupRef.current();
+      adaptiveMonitorCleanupRef.current = null;
+    }
     if (iceRestartTimerRef.current) {
       window.clearTimeout(iceRestartTimerRef.current);
       iceRestartTimerRef.current = null;
@@ -1586,6 +1860,7 @@ function LetsTalkAppContent() {
     setCallSeconds(0);
     setActiveCallId(null);
     setMediaNotice(null);
+    setIsUltraLiteActive(false);
     isCallDocReadyRef.current = false;
     outgoingIceQueueRef.current = [];
     pendingRemoteCandidatesRef.current = [];
@@ -1755,7 +2030,10 @@ function LetsTalkAppContent() {
               .find((s) => s.track?.kind === 'audio');
             if (audioSender) {
               await audioSender.replaceTrack(newAudioTrack);
-              void applyOptimalSenderParameters(peerConnectionRef.current);
+              void applyAdaptiveCallProfile(
+                peerConnectionRef.current,
+                isUltraLiteActive ? 'ultralite' : 'hd'
+              );
             }
           }
           oldAudioTracks.forEach((t) => {
@@ -2031,7 +2309,6 @@ function LetsTalkAppContent() {
           // Ignore transceiver error
         }
       }
-      void applyOptimalSenderParameters(pc);
     } else {
       // Ensure valid SDP m-lines even if browser mic/camera permission was denied
       try {
@@ -2048,6 +2325,15 @@ function LetsTalkAppContent() {
       window.clearInterval(qosStatsTimerRef.current);
       qosStatsTimerRef.current = null;
     }
+    if (adaptiveMonitorCleanupRef.current) {
+      adaptiveMonitorCleanupRef.current();
+      adaptiveMonitorCleanupRef.current = null;
+    }
+    adaptiveMonitorCleanupRef.current = attachAdaptiveNetworkMonitor(pc, (profile) => {
+      if (peerConnectionRef.current === pc) {
+        setIsUltraLiteActive(profile === 'ultralite');
+      }
+    });
 
     pc.oniceconnectionstatechange = () => {
       if (peerConnectionRef.current !== pc) return;
@@ -2059,6 +2345,8 @@ function LetsTalkAppContent() {
         }
         setMediaNotice(null);
       } else if (state === 'disconnected') {
+        setIsUltraLiteActive(true);
+        void applyAdaptiveCallProfile(pc, 'ultralite');
         setMediaNotice('Weak network detected — stabilizing audio connection...');
         if (!iceRestartTimerRef.current) {
           iceRestartTimerRef.current = window.setTimeout(() => {
@@ -2196,7 +2484,7 @@ function LetsTalkAppContent() {
         offerToReceiveAudio: true,
         offerToReceiveVideo: mode === 'video',
       });
-      const tunedOfferSdp = optimizeOpusSdp(offer.sdp || '');
+      const tunedOfferSdp = optimizeOpusSdp(offer.sdp || '', isDeviceNetworkSlow());
       try {
         await pc.setLocalDescription({ type: offer.type, sdp: tunedOfferSdp });
       } catch {
@@ -2381,7 +2669,7 @@ function LetsTalkAppContent() {
       await flushPendingRemoteCandidates(pc);
 
       const answer = await pc.createAnswer();
-      const tunedAnswerSdp = optimizeOpusSdp(answer.sdp || '');
+      const tunedAnswerSdp = optimizeOpusSdp(answer.sdp || '', isDeviceNetworkSlow());
       try {
         await pc.setLocalDescription({ type: answer.type, sdp: tunedAnswerSdp });
       } catch {
@@ -2623,7 +2911,10 @@ function LetsTalkAppContent() {
             .find((s) => s.track?.kind === 'video');
           if (videoSender) {
             await videoSender.replaceTrack(newVideoTrack);
-            void applyOptimalSenderParameters(peerConnectionRef.current);
+            void applyAdaptiveCallProfile(
+              peerConnectionRef.current,
+              isUltraLiteActive ? 'ultralite' : 'hd'
+            );
           }
         }
       }
@@ -3493,6 +3784,10 @@ function LetsTalkAppContent() {
       }
       walkiePcRef.current = null;
     }
+    if (walkieAdaptiveCleanupRef.current) {
+      walkieAdaptiveCleanupRef.current();
+      walkieAdaptiveCleanupRef.current = null;
+    }
     if (walkieLocalStreamRef.current) {
       walkieLocalStreamRef.current.getTracks().forEach((t) => t.stop());
       walkieLocalStreamRef.current = null;
@@ -3543,6 +3838,10 @@ function LetsTalkAppContent() {
       }
       walkieDataChannelRef.current = null;
     }
+    if (walkieAdaptiveCleanupRef.current) {
+      walkieAdaptiveCleanupRef.current();
+      walkieAdaptiveCleanupRef.current = null;
+    }
     if (walkiePcRef.current) {
       try {
         walkiePcRef.current.onicecandidate = null;
@@ -3564,6 +3863,7 @@ function LetsTalkAppContent() {
         pc.addTrack(track, walkieLocalStreamRef.current!);
       });
     }
+    walkieAdaptiveCleanupRef.current = attachAdaptiveNetworkMonitor(pc);
 
     const bindDataChannel = (dc: RTCDataChannel) => {
       walkieDataChannelRef.current = dc;
@@ -3786,7 +4086,7 @@ function LetsTalkAppContent() {
         walkieActiveOfferNonceRef.current = nonce;
         const pc = setupWalkiePeerConnection(nonce, meta);
         const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: false });
-        const tunedOfferSdp = optimizeOpusSdp(offer.sdp || '');
+        const tunedOfferSdp = optimizeOpusSdp(offer.sdp || '', isDeviceNetworkSlow());
         await pc.setLocalDescription({ type: 'offer', sdp: tunedOfferSdp });
 
         if (!docExists) {
@@ -3929,7 +4229,7 @@ function LetsTalkAppContent() {
                   await pc.addIceCandidate(new RTCIceCandidate(ice)).catch(() => {});
                 }
                 const answer = await pc.createAnswer();
-                const tunedAnswerSdp = optimizeOpusSdp(answer.sdp || '');
+                const tunedAnswerSdp = optimizeOpusSdp(answer.sdp || '', isDeviceNetworkSlow());
                 await pc.setLocalDescription({ type: 'answer', sdp: tunedAnswerSdp });
                 await updateDoc(roomRef, {
                   answerSdp: tunedAnswerSdp,
@@ -6548,7 +6848,9 @@ function LetsTalkAppContent() {
                   )}
                   <span>
                     {callStatus === 'connected'
-                      ? 'Connected • HD Voice'
+                      ? isUltraLiteActive
+                        ? 'Connected • Low-Data Mode'
+                        : 'Connected • HD Voice'
                       : callStatus === 'failed'
                       ? 'Call Not Connected'
                       : 'Ringing • P2P Direct...'}
@@ -6755,7 +7057,7 @@ function LetsTalkAppContent() {
                           }`}
                         >
                           {callStatus === 'connected'
-                            ? formatCallDuration(callSeconds)
+                            ? `${formatCallDuration(callSeconds)}${isUltraLiteActive ? ' • Low-Data' : ''}`
                             : callStatus === 'failed'
                             ? 'Failed'
                             : 'Ringing...'}

@@ -43,12 +43,10 @@ import {
   MicOff,
   Volume2,
   VolumeX,
-  Sun,
   VideoOff,
   PhoneOff,
   ArrowLeft,
   Sliders,
-  Sparkles,
   RefreshCw,
   PhoneIncoming,
   PhoneOutgoing,
@@ -71,12 +69,16 @@ import {
   Info,
   Smile,
   Paperclip,
+  Star,
+  Pencil,
+  Copy,
 } from 'lucide-react';
 
 type BottomTab = 'home' | 'profile' | 'contacts' | 'chat';
 type ActiveScreen =
   | 'main'
   | 'add-contact'
+  | 'contact-detail'
   | 'incoming'
   | 'audio-call'
   | 'video-call'
@@ -235,6 +237,33 @@ const MY_USERNAME_STORAGE_KEY = 'letstalk_permanent_username_v2';
 const TAKEN_USERNAMES_REGISTRY_KEY = 'letstalk_taken_usernames_registry_v2';
 const CALL_HISTORY_STORAGE_KEY = 'letstalk_call_history_v2';
 const APP_NOTIFICATIONS_STORAGE_KEY = 'letstalk_app_notifications_v1';
+const PINNED_CONTACTS_STORAGE_KEY = 'letstalk_pinned_contacts_v1';
+
+function loadPinnedContacts(): string[] {
+  try {
+    const raw = localStorage.getItem(PINNED_CONTACTS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return Array.from(new Set(parsed.map((item) => sanitizeUsername(String(item))))).filter(
+          Boolean
+        );
+      }
+    }
+  } catch {
+    // Ignore storage read error
+  }
+  return [];
+}
+
+function savePinnedContacts(usernames: string[]) {
+  try {
+    const unique = Array.from(new Set(usernames.map(sanitizeUsername))).filter(Boolean);
+    localStorage.setItem(PINNED_CONTACTS_STORAGE_KEY, JSON.stringify(unique));
+  } catch {
+    // Ignore storage write error
+  }
+}
 
 function loadAppNotifications(): AppNotification[] {
   try {
@@ -588,7 +617,16 @@ function LetsTalkAppContent() {
     loadAppNotifications()
   );
   const [searchUsernameQuery, setSearchUsernameQuery] = useState('');
-  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [pinnedUsernames, setPinnedUsernames] = useState<string[]>(() => loadPinnedContacts());
+  const [expandedContactId, setExpandedContactId] = useState<string | null>(null);
+  const [detailContactUsername, setDetailContactUsername] = useState<string | null>(null);
+  const [isEditingContactName, setIsEditingContactName] = useState(false);
+  const [contactNameDraft, setContactNameDraft] = useState('');
+  const [isSavingContactName, setIsSavingContactName] = useState(false);
+  const [showDetailMenu, setShowDetailMenu] = useState(false);
+  const [copiedDetailUsername, setCopiedDetailUsername] = useState(false);
+  const [contactPhotos, setContactPhotos] = useState<Record<string, string>>({});
+  const fetchedContactPhotosRef = useRef<Set<string>>(new Set());
 
   // Slide-up Bottom @username Quick Call Sheet state
   const [isSearchSheetOpen, setIsSearchSheetOpen] = useState(false);
@@ -598,10 +636,21 @@ function LetsTalkAppContent() {
   const [isSpeakerOn, setIsSpeakerOn] = useState(true);
   const [isLoudBoost, setIsLoudBoost] = useState(false);
   const [isNoiseCut, setIsNoiseCut] = useState(true);
-  const [isLowLight, setIsLowLight] = useState(false);
-  const [isAudioOnly, setIsAudioOnly] = useState(false);
   const [isCameraOff, setIsCameraOff] = useState(false);
   const [cameraFacingMode, setCameraFacingMode] = useState<'user' | 'environment'>('user');
+  const [pipCorner, setPipCorner] = useState<'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'>('bottom-right');
+  const [pipDragOffset, setPipDragOffset] = useState<{ x: number; y: number } | null>(null);
+  const pipDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    boxLeft: number;
+    boxTop: number;
+    boxW: number;
+    boxH: number;
+    lastDx: number;
+    lastDy: number;
+  } | null>(null);
 
   // Real WebRTC & Live Call state
   const [callStatus, setCallStatus] = useState<'idle' | 'ringing' | 'connected' | 'failed'>('idle');
@@ -667,15 +716,25 @@ function LetsTalkAppContent() {
               const clean = sanitizeUsername(data.username);
               setMyUsername(clean);
               localStorage.setItem(MY_USERNAME_STORAGE_KEY, clean);
-              // Ensure /usernames/{clean} also exists in Firestore for incoming call lookup
+              // Ensure /usernames/{clean} also exists in Firestore for incoming call lookup & photo sync
               const unameSnap = await getDoc(doc(db, 'usernames', clean));
+              const safePhotoUrl = (user.photoURL || '').slice(0, 500);
               if (!unameSnap.exists()) {
                 await setDoc(doc(db, 'usernames', clean), {
                   uid: user.uid,
                   username: clean,
                   displayName,
+                  photoUrl: safePhotoUrl,
                   createdAt: serverTimestamp(),
                 });
+              } else if (
+                unameSnap.data()?.uid === user.uid &&
+                safePhotoUrl &&
+                unameSnap.data()?.photoUrl !== safePhotoUrl
+              ) {
+                updateDoc(doc(db, 'usernames', clean), {
+                  photoUrl: safePhotoUrl,
+                }).catch(() => {});
               }
             }
           } else {
@@ -699,10 +758,12 @@ function LetsTalkAppContent() {
               user.displayName ||
               (user.email ? user.email.split('@')[0] : 'LetsTalk User')
             ).slice(0, 60);
+            const safePhotoUrl = (user.photoURL || '').slice(0, 500);
             batch.set(doc(db, 'usernames', chosenUsername), {
               uid: user.uid,
               username: chosenUsername,
               displayName,
+              photoUrl: safePhotoUrl,
               createdAt: serverTimestamp(),
             });
             batch.set(doc(db, 'users', user.uid), {
@@ -767,6 +828,47 @@ function LetsTalkAppContent() {
 
     return () => unsubscribeContacts();
   }, [firebaseUser]);
+
+  // 2b. Fetch public profile photoUrl from /usernames/{username} for saved contacts
+  useEffect(() => {
+    const usernamesToFetch = Array.from(
+      new Set([
+        ...contacts.map((c) => sanitizeUsername(c.username)),
+        ...(detailContactUsername ? [sanitizeUsername(detailContactUsername)] : []),
+      ])
+    ).filter((u) => u.length >= 3 && !fetchedContactPhotosRef.current.has(u));
+
+    if (usernamesToFetch.length === 0) return;
+
+    let cancelled = false;
+    usernamesToFetch.forEach((u) => fetchedContactPhotosRef.current.add(u));
+
+    Promise.all(
+      usernamesToFetch.map(async (uname) => {
+        try {
+          const snap = await getDoc(doc(db, 'usernames', uname));
+          if (!snap.exists()) return null;
+          const url = String(snap.data()?.photoUrl || '').trim();
+          return url ? ([uname, url] as const) : null;
+        } catch {
+          return null;
+        }
+      })
+    ).then((results) => {
+      if (cancelled) return;
+      const updates: Record<string, string> = {};
+      results.forEach((entry) => {
+        if (entry) updates[entry[0]] = entry[1];
+      });
+      if (Object.keys(updates).length > 0) {
+        setContactPhotos((prev) => ({ ...prev, ...updates }));
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [contacts, detailContactUsername]);
 
   // 3. Live Cloud check on `/usernames/{cleanDraft}` whenever typing in the Claim Modal
   const cleanDraft = sanitizeUsername(usernameDraft);
@@ -1088,6 +1190,7 @@ function LetsTalkAppContent() {
           uid: firebaseUser.uid,
           username: cleanDraft,
           displayName,
+          photoUrl: (firebaseUser.photoURL || '').slice(0, 500),
           createdAt: serverTimestamp(),
         });
 
@@ -1234,6 +1337,9 @@ function LetsTalkAppContent() {
     setHasLocalVideoStream(false);
     setHasRemoteVideoStream(false);
     setIsLoudBoost(false);
+    setPipCorner('bottom-right');
+    setPipDragOffset(null);
+    pipDragRef.current = null;
     setCallStatus('idle');
     setCallSeconds(0);
     setActiveCallId(null);
@@ -2071,6 +2177,76 @@ function LetsTalkAppContent() {
     };
   }, [activeScreen]);
 
+  // Smooth touch/mouse drag handlers for the Video Call self-camera PiP box (snaps strictly to the 4 corners)
+  const handlePipPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('button')) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture errors
+    }
+    pipDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      boxLeft: rect.left,
+      boxTop: rect.top,
+      boxW: rect.width,
+      boxH: rect.height,
+      lastDx: 0,
+      lastDy: 0,
+    };
+    setPipDragOffset({ x: 0, y: 0 });
+  };
+
+  const handlePipPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = pipDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+
+    const rawDx = e.clientX - drag.startX;
+    const rawDy = e.clientY - drag.startY;
+    const minLeft = 8;
+    const maxLeft = Math.max(minLeft, window.innerWidth - drag.boxW - 8);
+    const minTop = 76;
+    const maxTop = Math.max(minTop, window.innerHeight - drag.boxH - 120);
+
+    const clampedLeft = Math.max(minLeft, Math.min(maxLeft, drag.boxLeft + rawDx));
+    const clampedTop = Math.max(minTop, Math.min(maxTop, drag.boxTop + rawDy));
+    const dx = clampedLeft - drag.boxLeft;
+    const dy = clampedTop - drag.boxTop;
+
+    drag.lastDx = dx;
+    drag.lastDy = dy;
+    setPipDragOffset({ x: dx, y: dy });
+  };
+
+  const handlePipPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = pipDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    pipDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore capture release errors
+    }
+
+    const finalCenterX = drag.boxLeft + drag.lastDx + drag.boxW / 2;
+    const finalCenterY = drag.boxTop + drag.lastDy + drag.boxH / 2;
+    const isLeft = finalCenterX < window.innerWidth / 2;
+    const isTop = finalCenterY < window.innerHeight / 2;
+    const targetCorner = isTop
+      ? isLeft
+        ? 'top-left'
+        : 'top-right'
+      : isLeft
+      ? 'bottom-left'
+      : 'bottom-right';
+
+    setPipDragOffset(null);
+    setPipCorner(targetCorner);
+  };
+
   // Real Hardware Microphone Mute Toggle
   const toggleMuteCall = () => {
     playTapSound();
@@ -2133,7 +2309,8 @@ function LetsTalkAppContent() {
   };
 
   const startAudioCall = (contact?: ContactItem) => {
-    setOpenMenuId(null);
+    setExpandedContactId(null);
+    setShowDetailMenu(false);
     setIsSearchSheetOpen(false);
     const cleanQuery = sanitizeUsername(searchUsernameQuery);
     let target: ContactItem;
@@ -2165,7 +2342,8 @@ function LetsTalkAppContent() {
   };
 
   const startVideoCall = (contact?: ContactItem) => {
-    setOpenMenuId(null);
+    setExpandedContactId(null);
+    setShowDetailMenu(false);
     setIsSearchSheetOpen(false);
     const cleanQuery = sanitizeUsername(searchUsernameQuery);
     let target: ContactItem;
@@ -2198,7 +2376,8 @@ function LetsTalkAppContent() {
 
   const openChatWithContact = (contact: ContactItem) => {
     playTapSound();
-    setOpenMenuId(null);
+    setExpandedContactId(null);
+    setShowDetailMenu(false);
     setIsSearchSheetOpen(false);
     setActiveChatContact(contact);
     setSelectedContact(contact);
@@ -2274,23 +2453,6 @@ function LetsTalkAppContent() {
     e.target.value = '';
   };
 
-  const openIncoming = (contact?: ContactItem) => {
-    setOpenMenuId(null);
-    setIsSearchSheetOpen(false);
-    const target =
-      contact ||
-      contacts[0] || {
-        id: 'incoming',
-        name: 'Incoming Caller',
-        username: 'caller',
-        initial: 'C',
-        avatarColor: 'bg-[#0066FF]',
-      };
-    setSelectedContact(target);
-    recordCallHistoryEntry(target, 'incoming');
-    setActiveScreen('incoming');
-  };
-
   const handleAddContactFromSearch = async (userToAdd: DirectoryUser) => {
     playTapSound(852, 1477);
     const cleanUser = sanitizeUsername(userToAdd.username);
@@ -2335,8 +2497,9 @@ function LetsTalkAppContent() {
     );
   };
 
-  const handleDeleteContact = async (id: string) => {
-    setOpenMenuId(null);
+  const handleDeleteContact = async (id: string, contactUsername?: string) => {
+    setExpandedContactId((prev) => (prev === id ? null : prev));
+    setShowDetailMenu(false);
     if (firebaseUser) {
       const contactPath = `users/${firebaseUser.uid}/contacts/${id}`;
       try {
@@ -2347,7 +2510,126 @@ function LetsTalkAppContent() {
     } else {
       setContacts((prev) => prev.filter((c) => c.id !== id));
     }
+    const cleanRemoved = sanitizeUsername(contactUsername || id);
+    if (cleanRemoved) {
+      setPinnedUsernames((prev) => {
+        const next = prev.filter((u) => u !== cleanRemoved);
+        savePinnedContacts(next);
+        return next;
+      });
+    }
+    if (activeScreen === 'contact-detail') {
+      setDetailContactUsername(null);
+      setIsEditingContactName(false);
+      setActiveScreen('main');
+      setActiveTab('contacts');
+    }
   };
+
+  const togglePinContact = (username: string) => {
+    playTapSound();
+    const clean = sanitizeUsername(username);
+    if (!clean) return;
+    setPinnedUsernames((prev) => {
+      const exists = prev.includes(clean);
+      const next = exists ? prev.filter((u) => u !== clean) : [clean, ...prev];
+      savePinnedContacts(next);
+      return next;
+    });
+  };
+
+  const openContactDetail = (contact: ContactItem) => {
+    playTapSound();
+    const clean = sanitizeUsername(contact.username);
+    setDetailContactUsername(clean);
+    setSelectedContact(contact);
+    setIsEditingContactName(false);
+    setContactNameDraft(contact.name);
+    setShowDetailMenu(false);
+    setCopiedDetailUsername(false);
+    setActiveScreen('contact-detail');
+  };
+
+  const handleSaveCustomContactName = async (contact: ContactItem) => {
+    const trimmed = contactNameDraft.trim().slice(0, 60);
+    if (!trimmed || isSavingContactName) return;
+    playTapSound(852, 1477);
+    setIsSavingContactName(true);
+
+    const newInitial =
+      trimmed.charAt(0).toUpperCase() || sanitizeUsername(contact.username).charAt(0).toUpperCase() || 'U';
+    const cleanUname = sanitizeUsername(contact.username);
+
+    try {
+      if (firebaseUser) {
+        const contactPath = `users/${firebaseUser.uid}/contacts/${contact.id}`;
+        try {
+          await updateDoc(doc(db, 'users', firebaseUser.uid, 'contacts', contact.id), {
+            name: trimmed,
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, contactPath);
+          setIsSavingContactName(false);
+          return;
+        }
+      }
+
+      setContacts((prev) =>
+        prev.map((c) => (c.id === contact.id ? { ...c, name: trimmed, initial: newInitial } : c))
+      );
+      setSelectedContact((prev) =>
+        sanitizeUsername(prev.username) === cleanUname
+          ? { ...prev, name: trimmed, initial: newInitial }
+          : prev
+      );
+      setCallHistory((prev) => {
+        const updated = prev.map((item) =>
+          sanitizeUsername(item.username) === cleanUname
+            ? { ...item, contactName: trimmed, initial: newInitial }
+            : item
+        );
+        saveCallHistory(updated);
+        return updated;
+      });
+      setIsEditingContactName(false);
+    } finally {
+      setIsSavingContactName(false);
+    }
+  };
+
+  const handleClearContactHistory = (username: string) => {
+    playTapSound();
+    const clean = sanitizeUsername(username);
+    setCallHistory((prev) => {
+      const next = prev.filter((item) => sanitizeUsername(item.username) !== clean);
+      saveCallHistory(next);
+      return next;
+    });
+    setShowDetailMenu(false);
+  };
+
+  const handleCopyDetailUsername = async (username: string) => {
+    playTapSound();
+    try {
+      await navigator.clipboard.writeText(formatUsername(username));
+    } catch {
+      // Fallback ignored if clipboard restricted
+    }
+    setCopiedDetailUsername(true);
+    setTimeout(() => setCopiedDetailUsername(false), 1600);
+    setShowDetailMenu(false);
+  };
+
+  const sortedContacts = [...contacts].sort((a, b) => {
+    const aPinnedIdx = pinnedUsernames.indexOf(sanitizeUsername(a.username));
+    const bPinnedIdx = pinnedUsernames.indexOf(sanitizeUsername(b.username));
+    const aPinned = aPinnedIdx !== -1;
+    const bPinned = bPinnedIdx !== -1;
+    if (aPinned && !bPinned) return -1;
+    if (!aPinned && bPinned) return 1;
+    if (aPinned && bPinned) return aPinnedIdx - bPinnedIdx;
+    return 0;
+  });
 
   // Filter Contacts & Call History on the Home screen based on the Home Search Bar
   const normalizedHomeSearch = homeHistorySearchQuery.trim().toLowerCase().replace(/^@+/, '');
@@ -2901,86 +3183,124 @@ function LetsTalkAppContent() {
                 </div>
               ) : (
                 <div className="space-y-2.5">
-                  {contacts.map((contact) => (
-                    <div
-                      key={contact.id}
-                      className="relative bg-white rounded-[20px] px-4 py-3.5 border border-blue-100 flex items-center justify-between gap-3"
-                    >
-                      <div className="flex items-center gap-3.5 min-w-0">
-                        <div
-                          className={`w-12 h-12 rounded-full ${contact.avatarColor} text-white font-bold text-xl flex items-center justify-center shrink-0`}
-                        >
-                          {contact.initial}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="text-base font-bold text-[#111827] truncate">
-                            {contact.name}
-                          </div>
-                          <div className="text-xs font-mono font-semibold text-[#0066FF] truncate">
-                            {formatUsername(contact.username)}
-                          </div>
-                        </div>
-                      </div>
+                  {sortedContacts.map((contact) => {
+                    const cleanUname = sanitizeUsername(contact.username);
+                    const isPinned = pinnedUsernames.includes(cleanUname);
+                    const isExpanded = expandedContactId === contact.id;
+                    const photoUrl = contactPhotos[cleanUname];
 
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => openChatWithContact(contact)}
-                          title="Message"
-                          className="w-11 h-11 rounded-full bg-[#F5F9FF] hover:bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center cursor-pointer"
-                        >
-                          <MessageSquare className="w-5 h-5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => startAudioCall(contact)}
-                          title="Audio Call"
-                          className="w-11 h-11 rounded-full bg-[#E0F2FE] hover:bg-[#BAE6FD] text-[#0284C7] flex items-center justify-center cursor-pointer"
-                        >
-                          <Phone className="w-5 h-5 fill-[#0284C7]" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => startVideoCall(contact)}
-                          title="Video Call"
-                          className="w-11 h-11 rounded-full bg-[#EBF3FF] hover:bg-[#D7E8FF] text-[#0066FF] flex items-center justify-center cursor-pointer"
-                        >
-                          <Video className="w-5 h-5 fill-[#0066FF]" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setOpenMenuId((prev) => (prev === contact.id ? null : contact.id))
-                          }
-                          aria-label={`More options for ${contact.name}`}
-                          className="w-8 h-10 rounded-full hover:bg-blue-50 text-[#64748B] flex items-center justify-center transition-colors cursor-pointer"
-                        >
-                          <MoreVertical className="w-5 h-5" />
-                        </button>
-                      </div>
-
-                      {openMenuId === contact.id && (
-                        <div className="absolute right-4 top-16 z-20 w-44 bg-white rounded-2xl shadow-lg border border-blue-100 py-1.5 text-sm">
+                    return (
+                      <div
+                        key={contact.id}
+                        className="bg-white rounded-[20px] border border-blue-100 overflow-hidden transition-colors"
+                      >
+                        <div className="flex items-center justify-between gap-2 px-4 py-3">
                           <button
                             type="button"
-                            onClick={() => openIncoming(contact)}
-                            className="w-full px-4 py-2.5 text-left font-semibold text-slate-700 hover:bg-blue-50 flex items-center gap-2.5 cursor-pointer"
+                            onClick={() => {
+                              playTapSound();
+                              setExpandedContactId((prev) =>
+                                prev === contact.id ? null : contact.id
+                              );
+                            }}
+                            className="flex-1 flex items-center gap-3.5 min-w-0 text-left cursor-pointer py-0.5"
                           >
-                            <PhoneIncoming className="w-4 h-4 text-[#0066FF]" />
-                            <span>Incoming UI</span>
+                            {photoUrl ? (
+                              <img
+                                src={photoUrl}
+                                alt={contact.name}
+                                referrerPolicy="no-referrer"
+                                onError={() => {
+                                  setContactPhotos((prev) => {
+                                    const next = { ...prev };
+                                    delete next[cleanUname];
+                                    return next;
+                                  });
+                                }}
+                                className="w-12 h-12 rounded-full object-cover shrink-0 border border-blue-100"
+                              />
+                            ) : (
+                              <div
+                                className={`w-12 h-12 rounded-full ${contact.avatarColor} text-white font-bold text-xl flex items-center justify-center shrink-0`}
+                              >
+                                {contact.initial}
+                              </div>
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-base font-bold text-[#111827] truncate">
+                                  {contact.name}
+                                </span>
+                                {isPinned && (
+                                  <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-400 shrink-0" />
+                                )}
+                              </div>
+                              <div className="text-xs font-mono font-semibold text-[#0066FF] truncate">
+                                {formatUsername(contact.username)}
+                              </div>
+                            </div>
                           </button>
+
                           <button
                             type="button"
-                            onClick={() => handleDeleteContact(contact.id)}
-                            className="w-full px-4 py-2.5 text-left font-semibold text-rose-600 hover:bg-rose-50 flex items-center gap-2.5 cursor-pointer"
+                            onClick={() => openContactDetail(contact)}
+                            aria-label={`View details for ${contact.name}`}
+                            className="w-10 h-10 rounded-full hover:bg-[#EBF3FF] text-[#64748B] hover:text-[#0066FF] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
                           >
-                            <X className="w-4 h-4" />
-                            <span>Remove</span>
+                            <ChevronRight className="w-5 h-5" />
                           </button>
                         </div>
-                      )}
-                    </div>
-                  ))}
+
+                        <AnimatePresence initial={false}>
+                          {isExpanded && (
+                            <motion.div
+                              initial={{ height: 0, opacity: 0 }}
+                              animate={{ height: 'auto', opacity: 1 }}
+                              exit={{ height: 0, opacity: 0 }}
+                              transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                              className="overflow-hidden border-t border-blue-50 bg-[#F8FBFF]"
+                            >
+                              <div className="grid grid-cols-3 gap-2 px-3.5 py-3">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setExpandedContactId(null);
+                                    startAudioCall(contact);
+                                  }}
+                                  className="min-h-[44px] rounded-xl bg-[#E0F2FE] hover:bg-[#BAE6FD] text-[#0369A1] font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                                >
+                                  <Phone className="w-4 h-4 fill-[#0369A1]" />
+                                  <span>Call</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setExpandedContactId(null);
+                                    startVideoCall(contact);
+                                  }}
+                                  className="min-h-[44px] rounded-xl bg-[#EBF3FF] hover:bg-[#D7E8FF] text-[#0066FF] font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                                >
+                                  <Video className="w-4 h-4 fill-[#0066FF]" />
+                                  <span>Video</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setExpandedContactId(null);
+                                    openChatWithContact(contact);
+                                  }}
+                                  className="min-h-[44px] rounded-xl bg-white hover:bg-blue-50 border border-blue-100 text-[#111827] font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                                >
+                                  <MessageSquare className="w-4 h-4 text-[#0066FF]" />
+                                  <span>Chat</span>
+                                </button>
+                              </div>
+                            </motion.div>
+                          )}
+                        </AnimatePresence>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </motion.div>
@@ -3708,6 +4028,345 @@ function LetsTalkAppContent() {
           )}
 
           {/* ======================================================
+              CONTACT DETAIL SCREEN (OPENED FROM CONTACTS '>' ARROW)
+             ====================================================== */}
+          {activeScreen === 'contact-detail' && (() => {
+            const detailContact =
+              contacts.find(
+                (c) => sanitizeUsername(c.username) === sanitizeUsername(detailContactUsername || '')
+              ) || selectedContact;
+            const detailCleanUname = sanitizeUsername(detailContact.username);
+            const isDetailPinned = pinnedUsernames.includes(detailCleanUname);
+            const detailPhotoUrl = contactPhotos[detailCleanUname];
+            const contactCallLogs = callHistory.filter(
+              (item) => sanitizeUsername(item.username) === detailCleanUname
+            );
+
+            return (
+              <motion.div
+                key="screen-contact-detail"
+                initial={{ opacity: 0, x: 18 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: -18 }}
+                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                className="max-w-xl mx-auto space-y-6 pb-8"
+              >
+                {/* Top Navigation Bar: Back (left), Star Pin + 3-Dot Menu ONLY (right) */}
+                <div className="relative flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowDetailMenu(false);
+                      setIsEditingContactName(false);
+                      setActiveScreen('main');
+                      setActiveTab('contacts');
+                    }}
+                    aria-label="Back to contacts"
+                    className="min-w-[44px] min-h-[44px] rounded-full bg-white border border-blue-100 hover:bg-blue-50 flex items-center justify-center text-[#0066FF] cursor-pointer"
+                  >
+                    <ArrowLeft className="w-5 h-5" />
+                  </button>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => togglePinContact(detailCleanUname)}
+                      title={isDetailPinned ? 'Unpin contact' : 'Pin contact to top'}
+                      aria-label={isDetailPinned ? 'Unpin contact' : 'Pin contact to top'}
+                      className={`min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                        isDetailPinned
+                          ? 'bg-amber-50 text-amber-500 border border-amber-200'
+                          : 'bg-white border border-blue-100 text-[#475569] hover:bg-blue-50'
+                      }`}
+                    >
+                      <Star
+                        className={`w-5 h-5 ${isDetailPinned ? 'fill-amber-400 text-amber-500' : ''}`}
+                      />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowDetailMenu((prev) => !prev)}
+                      aria-label="More contact options"
+                      className="min-w-[44px] min-h-[44px] rounded-full bg-white border border-blue-100 hover:bg-blue-50 text-[#475569] flex items-center justify-center transition-colors cursor-pointer"
+                    >
+                      <MoreVertical className="w-5 h-5" />
+                    </button>
+                  </div>
+
+                  {showDetailMenu && (
+                    <div className="absolute right-0 top-13 z-30 w-52 bg-white rounded-2xl shadow-xl border border-blue-100 py-1.5 text-sm">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowDetailMenu(false);
+                          setContactNameDraft(detailContact.name);
+                          setIsEditingContactName(true);
+                        }}
+                        className="w-full px-4 py-2.5 text-left font-semibold text-[#111827] hover:bg-blue-50 flex items-center gap-2.5 cursor-pointer"
+                      >
+                        <Pencil className="w-4 h-4 text-[#0066FF]" />
+                        <span>Rename Contact</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyDetailUsername(detailContact.username)}
+                        className="w-full px-4 py-2.5 text-left font-semibold text-[#111827] hover:bg-blue-50 flex items-center gap-2.5 cursor-pointer"
+                      >
+                        <Copy className="w-4 h-4 text-[#0066FF]" />
+                        <span>Copy @username</span>
+                      </button>
+                      {contactCallLogs.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handleClearContactHistory(detailContact.username)}
+                          className="w-full px-4 py-2.5 text-left font-semibold text-[#475569] hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
+                        >
+                          <Clock className="w-4 h-4 text-[#64748B]" />
+                          <span>Clear Call History</span>
+                        </button>
+                      )}
+                      <div className="my-1 border-t border-slate-100" />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleDeleteContact(detailContact.id, detailContact.username)
+                        }
+                        className="w-full px-4 py-2.5 text-left font-semibold text-rose-600 hover:bg-rose-50 flex items-center gap-2.5 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                        <span>Remove Contact</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Centered Profile Photo, Custom Renameable Name, and @username */}
+                <div className="flex flex-col items-center text-center pt-2">
+                  {detailPhotoUrl ? (
+                    <img
+                      src={detailPhotoUrl}
+                      alt={detailContact.name}
+                      referrerPolicy="no-referrer"
+                      onError={() => {
+                        setContactPhotos((prev) => {
+                          const next = { ...prev };
+                          delete next[detailCleanUname];
+                          return next;
+                        });
+                      }}
+                      className="w-24 h-24 rounded-full object-cover shadow-md border-4 border-white"
+                    />
+                  ) : (
+                    <div
+                      className={`w-24 h-24 rounded-full ${detailContact.avatarColor} text-white font-extrabold text-4xl flex items-center justify-center shadow-md border-4 border-white`}
+                    >
+                      {detailContact.initial}
+                    </div>
+                  )}
+
+                  {/* Custom Name Row with Edit Pencil strictly next to Name */}
+                  {isEditingContactName ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        handleSaveCustomContactName(detailContact);
+                      }}
+                      className="mt-4 flex items-center justify-center gap-2 w-full max-w-xs"
+                    >
+                      <input
+                        type="text"
+                        value={contactNameDraft}
+                        onChange={(e) => setContactNameDraft(e.target.value)}
+                        maxLength={60}
+                        autoFocus
+                        placeholder="Custom contact name"
+                        className="flex-1 min-w-0 px-3.5 py-2 rounded-xl bg-white border border-[#0066FF] text-base font-bold text-[#111827] text-center focus:outline-none focus:ring-2 focus:ring-blue-200"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!contactNameDraft.trim() || isSavingContactName}
+                        aria-label="Save custom name"
+                        className="w-10 h-10 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] disabled:opacity-50 text-white flex items-center justify-center shrink-0 cursor-pointer"
+                      >
+                        <Check className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsEditingContactName(false);
+                          setContactNameDraft(detailContact.name);
+                        }}
+                        aria-label="Cancel rename"
+                        className="w-10 h-10 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-[#64748B] flex items-center justify-center shrink-0 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </form>
+                  ) : (
+                    <div className="mt-4 flex items-center justify-center gap-2 max-w-full px-4">
+                      <h2 className="text-2xl font-extrabold text-[#111827] truncate">
+                        {detailContact.name}
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          playTapSound();
+                          setContactNameDraft(detailContact.name);
+                          setIsEditingContactName(true);
+                        }}
+                        title="Customize contact name"
+                        aria-label="Customize contact name"
+                        className="w-8 h-8 rounded-full bg-white border border-blue-100 hover:bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="mt-1 flex items-center justify-center gap-2">
+                    <span className="text-sm font-mono font-semibold text-[#0066FF]">
+                      {formatUsername(detailContact.username)}
+                    </span>
+                    {copiedDetailUsername && (
+                      <span className="text-xs font-bold text-emerald-600">Copied</span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Primary Contact Action Card: @username + Call / Video / Chat buttons */}
+                <div className="bg-white rounded-[22px] px-4 py-4 border border-blue-100 flex items-center justify-between gap-3 shadow-xs">
+                  <div className="min-w-0">
+                    <div className="text-[15px] font-bold font-mono text-[#111827] truncate">
+                      {formatUsername(detailContact.username)}
+                    </div>
+                    <div className="text-xs font-medium text-[#526074] mt-0.5">
+                      {isDetailPinned ? 'Pinned • LetsTalk Contact' : 'LetsTalk Contact'}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => startAudioCall(detailContact)}
+                      title="Audio Call"
+                      aria-label="Audio Call"
+                      className="w-11 h-11 rounded-full bg-[#E0F2FE] hover:bg-[#BAE6FD] text-[#0284C7] flex items-center justify-center transition-colors cursor-pointer"
+                    >
+                      <Phone className="w-5 h-5 fill-[#0284C7]" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => startVideoCall(detailContact)}
+                      title="Video Call"
+                      aria-label="Video Call"
+                      className="w-11 h-11 rounded-full bg-[#EBF3FF] hover:bg-[#D7E8FF] text-[#0066FF] flex items-center justify-center transition-colors cursor-pointer"
+                    >
+                      <Video className="w-5 h-5 fill-[#0066FF]" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openChatWithContact(detailContact)}
+                      title="Chat"
+                      aria-label="Chat"
+                      className="w-11 h-11 rounded-full bg-[#F5F9FF] hover:bg-[#EBF3FF] border border-blue-100 text-[#0066FF] flex items-center justify-center transition-colors cursor-pointer"
+                    >
+                      <MessageSquare className="w-5 h-5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Per-Contact Call History */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between px-1">
+                    <h3 className="text-sm font-extrabold text-[#111827] uppercase tracking-wide">
+                      Call History
+                    </h3>
+                    {contactCallLogs.length > 0 && (
+                      <span className="text-xs font-semibold text-[#64748B]">
+                        {contactCallLogs.length}{' '}
+                        {contactCallLogs.length === 1 ? 'call' : 'calls'}
+                      </span>
+                    )}
+                  </div>
+
+                  {contactCallLogs.length === 0 ? (
+                    <div className="bg-white rounded-[20px] px-5 py-8 border border-blue-100 text-center">
+                      <Clock className="w-7 h-7 mx-auto text-[#94A3B8]" />
+                      <p className="mt-2.5 text-sm font-bold text-[#111827]">
+                        No call history yet
+                      </p>
+                      <p className="mt-0.5 text-xs text-[#64748B]">
+                        Your audio and video calls with {detailContact.name} will appear here.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="bg-white rounded-[20px] border border-blue-100 divide-y divide-blue-50 overflow-hidden">
+                      {contactCallLogs.map((log) => (
+                        <div
+                          key={log.id}
+                          className="px-4 py-3 flex items-center justify-between gap-3"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div
+                              className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${
+                                log.callType === 'video'
+                                  ? 'bg-[#EBF3FF] text-[#0066FF]'
+                                  : log.callType === 'incoming'
+                                  ? 'bg-emerald-50 text-emerald-600'
+                                  : 'bg-[#E0F2FE] text-[#0284C7]'
+                              }`}
+                            >
+                              {log.callType === 'video' ? (
+                                <Video className="w-4 h-4" />
+                              ) : log.callType === 'incoming' ? (
+                                <PhoneIncoming className="w-4 h-4" />
+                              ) : (
+                                <PhoneOutgoing className="w-4 h-4" />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-sm font-bold text-[#111827]">
+                                {log.callType === 'video'
+                                  ? 'Video Call'
+                                  : log.callType === 'incoming'
+                                  ? 'Incoming Call'
+                                  : 'Audio Call'}
+                              </div>
+                              <div className="text-xs font-medium text-[#64748B]">
+                                {log.timeLabel}
+                              </div>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              log.callType === 'video'
+                                ? startVideoCall(detailContact)
+                                : startAudioCall(detailContact)
+                            }
+                            aria-label={
+                              log.callType === 'video' ? 'Call back with video' : 'Call back'
+                            }
+                            className="w-9 h-9 rounded-full hover:bg-blue-50 text-[#0066FF] flex items-center justify-center shrink-0 cursor-pointer"
+                          >
+                            {log.callType === 'video' ? (
+                              <Video className="w-4 h-4" />
+                            ) : (
+                              <Phone className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </motion.div>
+            );
+          })()}
+
+          {/* ======================================================
               NOTIFICATIONS SCREEN (REAL APP & ACCOUNT NOTIFICATIONS ONLY)
              ====================================================== */}
           {activeScreen === 'notifications' && (
@@ -4032,12 +4691,8 @@ function LetsTalkAppContent() {
               <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
 
               {/* Full-Screen Remote Video / Dark Atmospheric Calling Stage */}
-              <div
-                className={`relative w-full h-full overflow-hidden ${
-                  isLowLight ? 'brightness-115 contrast-105' : ''
-                }`}
-              >
-                {hasRemoteVideoStream && !isAudioOnly ? (
+              <div className="relative w-full h-full overflow-hidden">
+                {hasRemoteVideoStream ? (
                   <video
                     ref={remoteVideoRef}
                     muted
@@ -4059,9 +4714,7 @@ function LetsTalkAppContent() {
                       {formatUsername(selectedContact.username)}
                     </p>
                     <p className="mt-2 text-sm font-semibold text-slate-300">
-                      {isAudioOnly
-                        ? 'Audio-Only Mode'
-                        : callStatus === 'connected'
+                      {callStatus === 'connected'
                         ? 'Connected • Waiting for video...'
                         : callStatus === 'failed'
                         ? 'Call Not Connected'
@@ -4070,51 +4723,39 @@ function LetsTalkAppContent() {
                   </div>
                 )}
 
-                {/* Top Floating Overlay Bar (Back + Caller Info + Live Timer + Flip) */}
+                {/* Top Floating Overlay Bar (Back + Caller Info + Live Timer) */}
                 <div className="absolute top-0 left-0 right-0 z-20 bg-gradient-to-b from-black/80 via-black/40 to-transparent px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-8">
-                  <div className="max-w-3xl mx-auto flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3 min-w-0">
-                      <button
-                        type="button"
-                        onClick={endActiveCall}
-                        aria-label="Leave video call"
-                        className="w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-md text-white flex items-center justify-center shrink-0 cursor-pointer transition-colors"
-                      >
-                        <ArrowLeft className="w-5 h-5" />
-                      </button>
-                      <div className="min-w-0">
-                        <div className="font-extrabold text-white text-base leading-tight truncate drop-shadow-sm">
-                          {selectedContact.name}
-                        </div>
-                        <div className="flex items-center gap-2 mt-0.5 text-xs font-semibold">
-                          <span className="font-mono text-blue-200 truncate">
-                            {formatUsername(selectedContact.username)}
-                          </span>
-                          <span className="text-white/40">•</span>
-                          <span
-                            className={`font-mono tabular-nums font-bold shrink-0 ${
-                              callStatus === 'failed' ? 'text-rose-400' : 'text-emerald-400'
-                            }`}
-                          >
-                            {callStatus === 'connected'
-                              ? formatCallDuration(callSeconds)
-                              : callStatus === 'failed'
-                              ? 'Failed'
-                              : 'Ringing...'}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
+                  <div className="max-w-3xl mx-auto flex items-center gap-3">
                     <button
                       type="button"
-                      onClick={flipCameraCall}
-                      title="Flip Camera"
-                      aria-label="Flip Camera"
+                      onClick={endActiveCall}
+                      aria-label="Leave video call"
                       className="w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur-md text-white flex items-center justify-center shrink-0 cursor-pointer transition-colors"
                     >
-                      <RefreshCw className="w-4 h-4" />
+                      <ArrowLeft className="w-5 h-5" />
                     </button>
+                    <div className="min-w-0">
+                      <div className="font-extrabold text-white text-base leading-tight truncate drop-shadow-sm">
+                        {selectedContact.name}
+                      </div>
+                      <div className="flex items-center gap-2 mt-0.5 text-xs font-semibold">
+                        <span className="font-mono text-blue-200 truncate">
+                          {formatUsername(selectedContact.username)}
+                        </span>
+                        <span className="text-white/40">•</span>
+                        <span
+                          className={`font-mono tabular-nums font-bold shrink-0 ${
+                            callStatus === 'failed' ? 'text-rose-400' : 'text-emerald-400'
+                          }`}
+                        >
+                          {callStatus === 'connected'
+                            ? formatCallDuration(callSeconds)
+                            : callStatus === 'failed'
+                            ? 'Failed'
+                            : 'Ringing...'}
+                        </span>
+                      </div>
+                    </div>
                   </div>
 
                   {mediaNotice && (
@@ -4132,29 +4773,54 @@ function LetsTalkAppContent() {
                   )}
                 </div>
 
-                {/* Floating Corner Self-Camera PiP Preview (WhatsApp / IMO Style) */}
-                <div className="absolute right-4 bottom-[172px] sm:bottom-[184px] z-20 w-[106px] h-[152px] sm:w-36 sm:h-48 rounded-2xl bg-slate-900/90 border-2 border-white/75 shadow-2xl overflow-hidden">
-                  {hasLocalVideoStream && !isCameraOff && !isAudioOnly ? (
+                {/* Draggable Floating Self-Camera PiP Box (Snaps strictly to 4 corners: Top-Left, Top-Right, Bottom-Left, Bottom-Right) */}
+                <motion.div
+                  layout={pipDragOffset === null}
+                  transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                  onPointerDown={handlePipPointerDown}
+                  onPointerMove={handlePipPointerMove}
+                  onPointerUp={handlePipPointerUp}
+                  onPointerCancel={handlePipPointerUp}
+                  style={
+                    pipDragOffset
+                      ? {
+                          transform: `translate3d(${pipDragOffset.x}px, ${pipDragOffset.y}px, 0) scale(1.03)`,
+                        }
+                      : undefined
+                  }
+                  className={`absolute z-30 w-[106px] h-[152px] sm:w-36 sm:h-48 rounded-2xl bg-slate-900/90 border-2 border-white/75 shadow-2xl overflow-hidden touch-none select-none ${
+                    pipDragOffset ? 'cursor-grabbing' : 'cursor-grab'
+                  } ${
+                    pipCorner === 'top-left'
+                      ? 'top-[84px] left-4'
+                      : pipCorner === 'top-right'
+                      ? 'top-[84px] right-4'
+                      : pipCorner === 'bottom-left'
+                      ? 'bottom-[128px] left-4'
+                      : 'bottom-[128px] right-4'
+                  }`}
+                >
+                  {hasLocalVideoStream && !isCameraOff ? (
                     <video
                       ref={localVideoRef}
                       autoPlay
                       muted
                       playsInline
-                      className={`w-full h-full object-cover ${
+                      className={`w-full h-full object-cover pointer-events-none ${
                         cameraFacingMode === 'user' ? '-scale-x-100' : ''
-                      } ${isLowLight ? 'brightness-125 contrast-105' : ''}`}
+                      }`}
                     />
                   ) : (
-                    <div className="w-full h-full bg-slate-900 flex flex-col items-center justify-center gap-1.5 px-2 text-center">
+                    <div className="w-full h-full bg-slate-900 flex flex-col items-center justify-center gap-1.5 px-2 text-center pointer-events-none">
                       <div className="w-10 h-10 rounded-full bg-white/15 text-white font-bold text-sm flex items-center justify-center">
-                        {isCameraOff || isAudioOnly ? (
+                        {isCameraOff ? (
                           <VideoOff className="w-5 h-5" />
                         ) : (
                           (myName || 'Y').charAt(0).toUpperCase()
                         )}
                       </div>
                       <span className="text-[10px] font-bold text-white/80">
-                        {isCameraOff || isAudioOnly ? 'Camera Off' : 'You'}
+                        {isCameraOff ? 'Camera Off' : 'You'}
                       </span>
                     </div>
                   )}
@@ -4162,61 +4828,22 @@ function LetsTalkAppContent() {
                   <div className="absolute top-1.5 right-1.5 z-10">
                     <button
                       type="button"
-                      onClick={flipCameraCall}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        flipCameraCall();
+                      }}
                       title="Switch Camera"
                       aria-label="Switch Camera"
-                      className="w-6 h-6 rounded-full bg-black/50 hover:bg-black/70 text-white flex items-center justify-center cursor-pointer"
+                      className="w-7 h-7 rounded-full bg-black/55 hover:bg-black/75 text-white flex items-center justify-center cursor-pointer"
                     >
-                      <RefreshCw className="w-3 h-3" />
+                      <RefreshCw className="w-3.5 h-3.5" />
                     </button>
                   </div>
-                </div>
+                </motion.div>
 
                 {/* Bottom Floating Controls Directly Over Video */}
                 <div className="absolute bottom-0 left-0 right-0 z-20 bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-10 pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-                  <div className="max-w-md mx-auto space-y-4">
-                    {/* Compact Translucent Utility Row: Low Light | 2x Loud | Audio Only */}
-                    <div className="flex items-center justify-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setIsLowLight(!isLowLight)}
-                        className={`px-3 py-1.5 rounded-full text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 transition-colors cursor-pointer ${
-                          isLowLight
-                            ? 'bg-amber-400 text-slate-950'
-                            : 'bg-white/15 hover:bg-white/25 text-white'
-                        }`}
-                      >
-                        <Sun className="w-3.5 h-3.5" />
-                        <span>Low Light</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setIsLoudBoost(!isLoudBoost)}
-                        className={`px-3 py-1.5 rounded-full text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 transition-colors cursor-pointer ${
-                          isLoudBoost
-                            ? 'bg-[#0066FF] text-white'
-                            : 'bg-white/15 hover:bg-white/25 text-white'
-                        }`}
-                      >
-                        <Sparkles className="w-3.5 h-3.5" />
-                        <span>2x Loud</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setIsAudioOnly(!isAudioOnly)}
-                        className={`px-3 py-1.5 rounded-full text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 transition-colors cursor-pointer ${
-                          isAudioOnly
-                            ? 'bg-[#0066FF] text-white'
-                            : 'bg-white/15 hover:bg-white/25 text-white'
-                        }`}
-                      >
-                        <Phone className="w-3.5 h-3.5" />
-                        <span>Audio Only</span>
-                      </button>
-                    </div>
-
+                  <div className="max-w-md mx-auto">
                     {/* Primary Circular WhatsApp / IMO Action Dock */}
                     <div className="flex items-center justify-around px-1">
                       <button

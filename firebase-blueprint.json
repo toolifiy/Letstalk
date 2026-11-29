@@ -25,6 +25,12 @@
           "minLength": 1,
           "maxLength": 60
         },
+        "photoUrl": {
+          "type": "string",
+          "description": "Optional public profile photo URL for contact avatar display.",
+          "minLength": 0,
+          "maxLength": 500
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

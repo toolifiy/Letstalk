@@ -34,7 +34,7 @@ service cloud.firestore {
     // Validation Blueprint: UsernameClaim (/usernames/{username})
     function isValidUsernameClaim(data, usernameParam) {
       return data.keys().hasAll(['uid', 'username', 'displayName', 'createdAt'])
-        && data.keys().hasOnly(['uid', 'username', 'displayName', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'username', 'displayName', 'createdAt', 'photoUrl'])
         && data.uid is string
         && data.uid.size() >= 1
         && data.uid.size() <= 128
@@ -48,6 +48,7 @@ service cloud.firestore {
         && data.displayName is string
         && data.displayName.size() >= 1
         && data.displayName.size() <= 60
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
         && data.createdAt is timestamp;
     }
 
@@ -214,7 +215,7 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().username == existing().username
         && incoming().createdAt == existing().createdAt
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl']);
 
       allow delete: if isVerifiedUser()
         && isValidUsernameId(username)

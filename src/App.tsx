@@ -178,8 +178,8 @@ function buildRtcConfig(): RTCConfiguration {
 
 const RTC_CONFIG: RTCConfiguration = buildRtcConfig();
 
-// Tune Opus codec SDP for rock-steady, smooth full-flow voice across any mobile network:
-// Opus primary, 20ms smooth frames, In-Band FEC packet-loss recovery, 32kbps fullband mono voice, no choppy DTX.
+// Tune Opus codec SDP for natural fullband 48kHz voice without packet overload or 2-4s queueing delay:
+// 20ms standard WebRTC frames, In-Band FEC packet-loss recovery, 40kbps fullband mono voice, no choppy DTX.
 function optimizeOpusSdp(sdp: string): string {
   if (!sdp) return sdp;
   try {
@@ -209,24 +209,11 @@ function optimizeOpusSdp(sdp: string): string {
 
     if (!opusPayloadType || audioSectionStart === -1) return sdp;
 
-    // Ensure Opus is the primary negotiated audio codec
-    const mAudioParts = lines[audioSectionStart].split(' ');
-    if (mAudioParts.length > 3) {
-      const header = mAudioParts.slice(0, 3);
-      const payloads = mAudioParts.slice(3);
-      if (payloads.includes(opusPayloadType)) {
-        const rest = payloads.filter((pt) => pt !== opusPayloadType);
-        lines[audioSectionStart] = [...header, opusPayloadType, ...rest].join(' ');
-      }
-    }
-
     const desiredParams: Record<string, string> = {
-      minptime: '10',
+      minptime: '20',
       useinbandfec: '1',
-      maxaveragebitrate: '96000',
+      maxaveragebitrate: '40000',
       maxplaybackrate: '48000',
-      'sprop-maxcapturerate': '48000',
-      cbr: '0',
       stereo: '0',
       'sprop-stereo': '0',
       dtx: '0',
@@ -266,65 +253,30 @@ function optimizeOpusSdp(sdp: string): string {
   }
 }
 
-// Keep WebRTC audio receiver at ultra-low real-time latency (0ms artificial hold = instant voice)
-function configureReceiverJitterBuffer(
-  receiver: RTCRtpReceiver | undefined,
-  targetSeconds = 0
-) {
-  if (!receiver || receiver.track?.kind !== 'audio') return;
-  try {
-    const ext = receiver as RTCRtpReceiver & {
-      playoutDelayHint?: number;
-      jitterBufferTarget?: number;
-    };
-    if ('playoutDelayHint' in ext) {
-      ext.playoutDelayHint = targetSeconds;
-    }
-    if ('jitterBufferTarget' in ext) {
-      ext.jitterBufferTarget = Math.round(targetSeconds * 1000);
-    }
-  } catch {
-    // Browser does not expose jitter buffer target hints
-  }
+// Keep native WebRTC NetEQ adaptive jitter buffer untouched (no playoutDelayHint/jitterBufferTarget overrides)
+// so Chrome never locks into a 2-4s runaway underrun buffer on mobile networks.
+function configureReceiverJitterBuffer(_receiver: RTCRtpReceiver | undefined) {
+  // Intentionally left to native WebRTC NetEQ hardware clock
 }
 
-// Prioritize rich fullband audio (96kbps) over video so natural voice warmth & clarity are always preserved
+// Cap video sender bitrate during video calls so video never starves audio; leave audio sender untouched
 async function applyOptimalSenderParameters(
   pc: RTCPeerConnection,
-  options?: { audioMaxBitrate?: number; videoMaxBitrate?: number }
+  options?: { videoMaxBitrate?: number }
 ) {
-  const audioMaxBitrate = options?.audioMaxBitrate ?? 96000;
   const videoMaxBitrate = options?.videoMaxBitrate ?? 450000;
 
   for (const sender of pc.getSenders()) {
-    if (!sender.track) continue;
+    if (!sender.track || sender.track.kind !== 'video') continue;
     try {
       const params = sender.getParameters();
       if (!params.encodings || params.encodings.length === 0) {
         params.encodings = [{}];
       }
-
-      if (sender.track.kind === 'audio') {
-        params.encodings[0].maxBitrate = audioMaxBitrate;
-        (params.encodings[0] as RTCRtpEncodingParameters & { priority?: string }).priority = 'high';
-        (
-          params.encodings[0] as RTCRtpEncodingParameters & { networkPriority?: string }
-        ).networkPriority = 'high';
-      } else if (sender.track.kind === 'video') {
-        params.encodings[0].maxBitrate = videoMaxBitrate;
-        (params.encodings[0] as RTCRtpEncodingParameters & { priority?: string }).priority =
-          'medium';
-        (
-          params.encodings[0] as RTCRtpEncodingParameters & { networkPriority?: string }
-        ).networkPriority = 'low';
-        (
-          params as RTCRtpSendParameters & { degradationPreference?: string }
-        ).degradationPreference = 'maintain-framerate';
-      }
-
+      params.encodings[0].maxBitrate = videoMaxBitrate;
       await sender.setParameters(params);
     } catch {
-      // Ignore if browser rejects optional sender parameters
+      // Ignore if browser rejects optional video sender parameters
     }
   }
 }
@@ -2092,88 +2044,10 @@ function LetsTalkAppContent() {
       }
     }
 
-    // Real-time adaptive QoS controller with hysteresis: monitors live packet loss, jitter & RTT every 3s
-    // and smoothly adapts sender bitrates WITHOUT oscillating jitter-buffer delay (keeps voice in one steady flow).
-    let prevPacketsLost = 0;
-    let prevPacketsReceived = 0;
-    let lastAdaptiveTier: 'excellent' | 'medium' | 'weak' | null = null;
-    let pendingTier: 'excellent' | 'medium' | 'weak' | null = null;
-    let pendingTierStreak = 0;
-
     if (qosStatsTimerRef.current) {
       window.clearInterval(qosStatsTimerRef.current);
+      qosStatsTimerRef.current = null;
     }
-    qosStatsTimerRef.current = window.setInterval(async () => {
-      if (peerConnectionRef.current !== pc || pc.connectionState === 'closed') return;
-      if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') return;
-      try {
-        const stats = await pc.getStats();
-        let packetsLost = 0;
-        let packetsReceived = 0;
-        let jitter = 0;
-        let rtt = 0;
-
-        stats.forEach((report) => {
-          if (report.type === 'inbound-rtp' && report.kind === 'audio') {
-            packetsLost = typeof report.packetsLost === 'number' ? report.packetsLost : 0;
-            packetsReceived =
-              typeof report.packetsReceived === 'number' ? report.packetsReceived : 0;
-            jitter = typeof report.jitter === 'number' ? report.jitter : 0;
-          } else if (
-            report.type === 'candidate-pair' &&
-            (report.state === 'succeeded' || report.nominated)
-          ) {
-            if (typeof report.currentRoundTripTime === 'number') {
-              rtt = report.currentRoundTripTime;
-            }
-          }
-        });
-
-        const deltaLost = Math.max(0, packetsLost - prevPacketsLost);
-        const deltaRecv = Math.max(0, packetsReceived - prevPacketsReceived);
-        prevPacketsLost = packetsLost;
-        prevPacketsReceived = packetsReceived;
-
-        const totalDelta = deltaLost + deltaRecv;
-        const lossRate = totalDelta > 15 ? deltaLost / totalDelta : 0;
-
-        const nextTier: 'excellent' | 'medium' | 'weak' =
-          lossRate > 0.06 || jitter > 0.09 || rtt > 0.5
-            ? 'weak'
-            : lossRate > 0.02 || jitter > 0.04 || rtt > 0.25
-            ? 'medium'
-            : 'excellent';
-
-        if (nextTier === lastAdaptiveTier) {
-          pendingTier = null;
-          pendingTierStreak = 0;
-          return;
-        }
-
-        if (pendingTier === nextTier) {
-          pendingTierStreak += 1;
-        } else {
-          pendingTier = nextTier;
-          pendingTierStreak = 1;
-        }
-
-        if (pendingTierStreak >= 2 || lastAdaptiveTier === null) {
-          lastAdaptiveTier = nextTier;
-          pendingTier = null;
-          pendingTierStreak = 0;
-          setNetworkQuality(nextTier);
-
-          const audioMaxBitrate =
-            nextTier === 'weak' ? 48000 : nextTier === 'medium' ? 64000 : 96000;
-          const videoMaxBitrate =
-            nextTier === 'weak' ? 140000 : nextTier === 'medium' ? 260000 : 450000;
-
-          void applyOptimalSenderParameters(pc, { audioMaxBitrate, videoMaxBitrate });
-        }
-      } catch {
-        // Ignore transient getStats error
-      }
-    }, 3000);
 
     pc.oniceconnectionstatechange = () => {
       if (peerConnectionRef.current !== pc) return;
@@ -2184,7 +2058,6 @@ function LetsTalkAppContent() {
           iceRestartTimerRef.current = null;
         }
         setMediaNotice(null);
-        void applyOptimalSenderParameters(pc);
       } else if (state === 'disconnected') {
         setMediaNotice('Weak network detected — stabilizing audio connection...');
         if (!iceRestartTimerRef.current) {
@@ -2213,7 +2086,7 @@ function LetsTalkAppContent() {
 
     pc.ontrack = (event) => {
       if (event.track.kind === 'audio') {
-        configureReceiverJitterBuffer(event.receiver, 0);
+        configureReceiverJitterBuffer(event.receiver);
         if (!remoteAudioMedia.getTracks().some((t) => t.id === event.track.id)) {
           remoteAudioMedia.addTrack(event.track);
         }
@@ -3690,7 +3563,6 @@ function LetsTalkAppContent() {
         track.enabled = walkieSelfHoldingRef.current;
         pc.addTrack(track, walkieLocalStreamRef.current!);
       });
-      void applyOptimalSenderParameters(pc, { audioMaxBitrate: 96000 });
     }
 
     const bindDataChannel = (dc: RTCDataChannel) => {
@@ -3720,7 +3592,7 @@ function LetsTalkAppContent() {
     walkieRemoteStreamRef.current = remoteMedia;
 
     pc.ontrack = (event) => {
-      configureReceiverJitterBuffer(event.receiver, 0);
+      configureReceiverJitterBuffer(event.receiver);
 
       const incomingStream = event.streams && event.streams[0];
       if (incomingStream) {

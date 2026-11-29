@@ -178,7 +178,7 @@ function buildRtcConfig(): RTCConfiguration {
 
 const RTC_CONFIG: RTCConfiguration = buildRtcConfig();
 
-type AdaptiveCallProfile = 'hd' | 'ultralite';
+type AdaptiveCallProfile = 'hd' | 'lowdata' | 'ultralow';
 
 interface NetworkConnectionLike {
   effectiveType?: string;
@@ -199,22 +199,35 @@ function getBrowserNetworkConnection(): NetworkConnectionLike | undefined {
   return nav.connection || nav.mozConnection || nav.webkitConnection;
 }
 
-// Detect whether the local device is currently on a slow/constrained mobile link (2G, weak 3G, high RTT, or Data Saver)
-function isDeviceNetworkSlow(): boolean {
+// Classify local device link into 3 automatic gears: 'hd' (4G/5G/Wi-Fi), 'lowdata' (3G/Data Saver), 'ultralow' (2G/extreme)
+function getDeviceNetworkProfile(): AdaptiveCallProfile {
   const conn = getBrowserNetworkConnection();
-  if (!conn) return false;
-  if (conn.saveData === true) return true;
+  if (!conn) return 'hd';
   const eff = (conn.effectiveType || '').toLowerCase();
-  if (eff === 'slow-2g' || eff === '2g' || eff === '3g') return true;
-  if (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 0.75) return true;
-  if (typeof conn.rtt === 'number' && conn.rtt > 350) return true;
-  return false;
+  if (
+    eff === 'slow-2g' ||
+    eff === '2g' ||
+    (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 0.25) ||
+    (typeof conn.rtt === 'number' && conn.rtt > 600)
+  ) {
+    return 'ultralow';
+  }
+  if (
+    conn.saveData === true ||
+    eff === '3g' ||
+    (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 0.75) ||
+    (typeof conn.rtt === 'number' && conn.rtt > 350)
+  ) {
+    return 'lowdata';
+  }
+  return 'hd';
 }
 
-// Dual-Profile Opus SDP tuning:
-// - Normal HD (fast internet): 40kbps fullband 48kHz voice, 20ms frames, In-Band FEC, smooth continuous audio (dtx=0)
-// - Ultra-Lite (slow 2G/3G): 16kbps resilient voice, 20ms frames, In-Band FEC, DTX silence saving (dtx=1; usedtx=1)
-function optimizeOpusSdp(sdp: string, ultraLite = false): string {
+// 3-Gear Opus SDP tuning (keeps voice natural & non-robotic at every tier):
+// - HD (fast net): 40kbps fullband 48kHz voice, 20ms frames, In-Band FEC, dtx=0
+// - Low-Data (weak 3G/4G): 16kbps crisp voice, 20ms frames, In-Band FEC, DTX silence saving
+// - Ultra-Low (2G/1-bar): 10kbps clear natural SIM-call voice (~1.25 KB/s, above robotic threshold), In-Band FEC, DTX
+function optimizeOpusSdp(sdp: string, profile: AdaptiveCallProfile = 'hd'): string {
   if (!sdp) return sdp;
   try {
     const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
@@ -243,11 +256,14 @@ function optimizeOpusSdp(sdp: string, ultraLite = false): string {
 
     if (!opusPayloadType || audioSectionStart === -1) return sdp;
 
-    const desiredParams: Record<string, string> = ultraLite
+    const isConstrained = profile !== 'hd';
+    const targetBitrate = profile === 'ultralow' ? '10000' : profile === 'lowdata' ? '16000' : '40000';
+
+    const desiredParams: Record<string, string> = isConstrained
       ? {
           minptime: '20',
           useinbandfec: '1',
-          maxaveragebitrate: '16000',
+          maxaveragebitrate: targetBitrate,
           maxplaybackrate: '48000',
           stereo: '0',
           'sprop-stereo': '0',
@@ -257,7 +273,7 @@ function optimizeOpusSdp(sdp: string, ultraLite = false): string {
       : {
           minptime: '20',
           useinbandfec: '1',
-          maxaveragebitrate: '40000',
+          maxaveragebitrate: targetBitrate,
           maxplaybackrate: '48000',
           stereo: '0',
           'sprop-stereo': '0',
@@ -280,7 +296,7 @@ function optimizeOpusSdp(sdp: string, ultraLite = false): string {
           paramMap.set(trimmed.slice(0, eqIdx).trim(), trimmed.slice(eqIdx + 1).trim());
         }
       });
-      if (!ultraLite) {
+      if (!isConstrained) {
         paramMap.delete('usedtx');
       }
       Object.entries(desiredParams).forEach(([k, v]) => paramMap.set(k, v));
@@ -307,16 +323,16 @@ function configureReceiverJitterBuffer(_receiver: RTCRtpReceiver | undefined) {
   // Intentionally left to native WebRTC NetEQ hardware clock
 }
 
-// Dynamically switch audio & video sender bitrates ONLY on HD <-> Ultra-Lite transitions (never spams setParameters)
+// Dynamically switch audio & video sender bitrates ONLY on gear transitions (HD <-> Low-Data <-> Ultra-Low)
 async function applyAdaptiveCallProfile(
   pc: RTCPeerConnection,
   profile: AdaptiveCallProfile
 ) {
-  const isUltraLite = profile === 'ultralite';
-  const audioMaxBitrate = isUltraLite ? 16000 : 40000;
-  const videoMaxBitrate = isUltraLite ? 90000 : 450000;
-  const videoMaxFramerate = isUltraLite ? 12 : 24;
-  const videoScaleDown = isUltraLite ? 2 : 1;
+  // 10kbps floor keeps Opus speech clear and natural (never robotic/alien) while using only ~1.25 KB/s
+  const audioMaxBitrate = profile === 'ultralow' ? 10000 : profile === 'lowdata' ? 16000 : 40000;
+  const videoMaxBitrate = profile === 'ultralow' ? 35000 : profile === 'lowdata' ? 95000 : 450000;
+  const videoMaxFramerate = profile === 'ultralow' ? 6 : profile === 'lowdata' ? 12 : 24;
+  const videoScaleDown = profile === 'ultralow' ? 4 : profile === 'lowdata' ? 2 : 1;
 
   for (const sender of pc.getSenders()) {
     if (!sender.track) continue;
@@ -349,8 +365,8 @@ async function applyAdaptiveCallProfile(
         enc.maxBitrate = videoMaxBitrate;
         enc.maxFramerate = videoMaxFramerate;
         enc.scaleResolutionDownBy = videoScaleDown;
-        enc.priority = isUltraLite ? 'low' : 'medium';
-        enc.networkPriority = 'low';
+        enc.priority = profile === 'ultralow' ? 'very-low' : profile === 'lowdata' ? 'low' : 'medium';
+        enc.networkPriority = profile === 'ultralow' ? 'very-low' : 'low';
         try {
           await sender.setParameters(params);
         } catch {
@@ -370,13 +386,14 @@ async function applyAdaptiveCallProfile(
   }
 }
 
-// Dual-Side Auto-Adaptive Engine: monitors BOTH local & remote network health via WebRTC getStats() + navigator.connection.
-// Drops immediately to Ultra-Lite Low-Data mode when either side weakens; returns smoothly to HD after 3 clean checks.
+// 3-Gear Dual-Side Auto-Adaptive Engine:
+// Monitors BOTH local & remote network health via WebRTC getStats() + navigator.connection.
+// Shifts DOWN immediately (HD -> Low-Data -> Ultra-Low) on congestion; recovers smoothly step-by-step (3 clean checks per gear).
 function attachAdaptiveNetworkMonitor(
   pc: RTCPeerConnection,
   onProfileChange?: (profile: AdaptiveCallProfile) => void
 ): () => void {
-  let activeProfile: AdaptiveCallProfile = isDeviceNetworkSlow() ? 'ultralite' : 'hd';
+  let activeProfile: AdaptiveCallProfile = getDeviceNetworkProfile();
   let cleanStreak = 0;
   let stopped = false;
 
@@ -386,8 +403,10 @@ function attachAdaptiveNetworkMonitor(
   let prevRemoteSent = 0;
   let hasBaseline = false;
 
+  const isPeerClosed = () => pc.signalingState === 'closed';
+
   const shiftProfile = (nextProfile: AdaptiveCallProfile, forceApply = false) => {
-    if (stopped || pc.connectionState === 'closed') return;
+    if (stopped || isPeerClosed()) return;
     if (!forceApply && nextProfile === activeProfile) return;
     activeProfile = nextProfile;
     void applyAdaptiveCallProfile(pc, nextProfile);
@@ -399,22 +418,26 @@ function attachAdaptiveNetworkMonitor(
   void applyAdaptiveCallProfile(pc, activeProfile);
 
   const evaluateStats = async () => {
-    if (stopped || pc.connectionState === 'closed') return;
+    if (stopped || isPeerClosed()) return;
 
-    const localSlow = isDeviceNetworkSlow();
-    if (localSlow || pc.iceConnectionState === 'disconnected') {
+    const deviceTier = getDeviceNetworkProfile();
+    if (deviceTier === 'ultralow' || pc.iceConnectionState === 'disconnected') {
       cleanStreak = 0;
-      shiftProfile('ultralite');
+      shiftProfile('ultralow');
       return;
     }
 
     if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') {
+      if (deviceTier === 'lowdata' && activeProfile === 'hd') {
+        cleanStreak = 0;
+        shiftProfile('lowdata');
+      }
       return;
     }
 
     try {
       const stats = await pc.getStats();
-      if (stopped || pc.signalingState === 'closed') return;
+      if (stopped || isPeerClosed()) return;
 
       let inboundLost = 0;
       let inboundReceived = 0;
@@ -486,29 +509,63 @@ function attachAdaptiveNetworkMonitor(
       const worstJitter = Math.max(inboundJitter, remoteJitter);
       const worstRtt = Math.max(pairRtt, remoteRtt);
 
-      const isDegraded =
+      const isSevere =
+        worstLoss > 0.1 ||
+        worstJitter > 0.11 ||
+        worstRtt > 0.58 ||
+        (availableOutgoingBitrate > 0 && availableOutgoingBitrate < 45000);
+
+      const isModerate =
+        deviceTier === 'lowdata' ||
         worstLoss > 0.04 ||
         worstJitter > 0.06 ||
         worstRtt > 0.35 ||
         (availableOutgoingBitrate > 0 && availableOutgoingBitrate < 120000);
 
-      const isHealthy =
+      const canRecoverToLowData =
+        worstLoss < 0.045 &&
+        worstJitter < 0.065 &&
+        (worstRtt === 0 || worstRtt < 0.38) &&
+        (availableOutgoingBitrate === 0 || availableOutgoingBitrate > 80000);
+
+      const canRecoverToHd =
+        deviceTier === 'hd' &&
         worstLoss < 0.015 &&
         worstJitter < 0.03 &&
         (worstRtt === 0 || worstRtt < 0.22) &&
         (availableOutgoingBitrate === 0 || availableOutgoingBitrate > 220000);
 
-      if (isDegraded) {
+      if (isSevere) {
         cleanStreak = 0;
-        shiftProfile('ultralite');
-      } else if (activeProfile === 'ultralite' && isHealthy) {
+        shiftProfile('ultralow');
+      } else if (isModerate) {
+        if (activeProfile === 'hd') {
+          cleanStreak = 0;
+          shiftProfile('lowdata');
+        } else if (activeProfile === 'ultralow' && canRecoverToLowData) {
+          cleanStreak += 1;
+          if (cleanStreak >= 3) {
+            cleanStreak = 0;
+            shiftProfile('lowdata');
+          }
+        } else {
+          cleanStreak = 0;
+        }
+      } else if (activeProfile === 'ultralow' && canRecoverToLowData) {
         cleanStreak += 1;
-        // Hysteresis: wait for 3 consecutive clean checks (~7.5s) before smoothly upgrading back to HD
+        // Stepwise recovery: Ultra-Low -> Low-Data after 3 clean checks (~7.5s)
+        if (cleanStreak >= 3) {
+          cleanStreak = 0;
+          shiftProfile('lowdata');
+        }
+      } else if (activeProfile === 'lowdata' && canRecoverToHd) {
+        cleanStreak += 1;
+        // Stepwise recovery: Low-Data -> HD after 3 clean checks (~7.5s)
         if (cleanStreak >= 3) {
           cleanStreak = 0;
           shiftProfile('hd');
         }
-      } else if (!isHealthy) {
+      } else {
         cleanStreak = 0;
       }
     } catch {
@@ -518,9 +575,13 @@ function attachAdaptiveNetworkMonitor(
 
   const handleConnectionChange = () => {
     if (stopped) return;
-    if (isDeviceNetworkSlow()) {
+    const tier = getDeviceNetworkProfile();
+    if (tier === 'ultralow') {
       cleanStreak = 0;
-      shiftProfile('ultralite');
+      shiftProfile('ultralow');
+    } else if (tier === 'lowdata' && activeProfile === 'hd') {
+      cleanStreak = 0;
+      shiftProfile('lowdata');
     } else {
       void evaluateStats();
     }
@@ -1059,7 +1120,7 @@ function LetsTalkAppContent() {
     35, 65, 90, 55, 100, 75, 45, 85, 95, 60, 40, 70,
   ]);
   const [mediaNotice, setMediaNotice] = useState<string | null>(null);
-  const [isUltraLiteActive, setIsUltraLiteActive] = useState(false);
+  const [adaptiveCallProfile, setAdaptiveCallProfile] = useState<AdaptiveCallProfile>('hd');
 
   // Shared Web Audio & WebRTC Media Refs
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -1543,12 +1604,39 @@ function LetsTalkAppContent() {
     }
   };
 
+  const formatTimeWithAmPm = (rawTime: string): string => {
+    const trimmed = (rawTime || '').trim();
+    if (!trimmed) return '';
+    const amPmMatch = trimmed.match(/^0?(\d{1,2}):(\d{2})\s*([ap]\.?m\.?)$/i);
+    if (amPmMatch) {
+      const hour = Number(amPmMatch[1]);
+      const minute = amPmMatch[2];
+      const period = amPmMatch[3].toUpperCase().startsWith('P') ? 'PM' : 'AM';
+      return `${hour}:${minute} ${period}`;
+    }
+    const twentyFourMatch = trimmed.match(/^(\d{1,2}):(\d{2})$/);
+    if (twentyFourMatch) {
+      const hours24 = Number(twentyFourMatch[1]);
+      const minute = twentyFourMatch[2];
+      if (!Number.isNaN(hours24) && hours24 >= 0 && hours24 <= 23) {
+        const period = hours24 >= 12 ? 'PM' : 'AM';
+        const hour12 = hours24 % 12 || 12;
+        return `${hour12}:${minute} ${period}`;
+      }
+    }
+    return trimmed;
+  };
+
   const recordCallHistoryEntry = (
     contact: ContactItem,
     callType: 'audio' | 'video' | 'incoming'
   ) => {
     const now = new Date();
-    const timeLabel = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const timeLabel = now.toLocaleTimeString('en-US', {
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    });
     const entry: CallHistoryItem = {
       id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       contactName: contact.name,
@@ -1860,7 +1948,7 @@ function LetsTalkAppContent() {
     setCallSeconds(0);
     setActiveCallId(null);
     setMediaNotice(null);
-    setIsUltraLiteActive(false);
+    setAdaptiveCallProfile('hd');
     isCallDocReadyRef.current = false;
     outgoingIceQueueRef.current = [];
     pendingRemoteCandidatesRef.current = [];
@@ -2032,7 +2120,7 @@ function LetsTalkAppContent() {
               await audioSender.replaceTrack(newAudioTrack);
               void applyAdaptiveCallProfile(
                 peerConnectionRef.current,
-                isUltraLiteActive ? 'ultralite' : 'hd'
+                adaptiveCallProfile
               );
             }
           }
@@ -2331,7 +2419,7 @@ function LetsTalkAppContent() {
     }
     adaptiveMonitorCleanupRef.current = attachAdaptiveNetworkMonitor(pc, (profile) => {
       if (peerConnectionRef.current === pc) {
-        setIsUltraLiteActive(profile === 'ultralite');
+        setAdaptiveCallProfile(profile);
       }
     });
 
@@ -2345,8 +2433,8 @@ function LetsTalkAppContent() {
         }
         setMediaNotice(null);
       } else if (state === 'disconnected') {
-        setIsUltraLiteActive(true);
-        void applyAdaptiveCallProfile(pc, 'ultralite');
+        setAdaptiveCallProfile('ultralow');
+        void applyAdaptiveCallProfile(pc, 'ultralow');
         setMediaNotice('Weak network detected — stabilizing audio connection...');
         if (!iceRestartTimerRef.current) {
           iceRestartTimerRef.current = window.setTimeout(() => {
@@ -2484,7 +2572,7 @@ function LetsTalkAppContent() {
         offerToReceiveAudio: true,
         offerToReceiveVideo: mode === 'video',
       });
-      const tunedOfferSdp = optimizeOpusSdp(offer.sdp || '', isDeviceNetworkSlow());
+      const tunedOfferSdp = optimizeOpusSdp(offer.sdp || '', getDeviceNetworkProfile());
       try {
         await pc.setLocalDescription({ type: offer.type, sdp: tunedOfferSdp });
       } catch {
@@ -2669,7 +2757,7 @@ function LetsTalkAppContent() {
       await flushPendingRemoteCandidates(pc);
 
       const answer = await pc.createAnswer();
-      const tunedAnswerSdp = optimizeOpusSdp(answer.sdp || '', isDeviceNetworkSlow());
+      const tunedAnswerSdp = optimizeOpusSdp(answer.sdp || '', getDeviceNetworkProfile());
       try {
         await pc.setLocalDescription({ type: answer.type, sdp: tunedAnswerSdp });
       } catch {
@@ -2913,7 +3001,7 @@ function LetsTalkAppContent() {
             await videoSender.replaceTrack(newVideoTrack);
             void applyAdaptiveCallProfile(
               peerConnectionRef.current,
-              isUltraLiteActive ? 'ultralite' : 'hd'
+              adaptiveCallProfile
             );
           }
         }
@@ -4086,7 +4174,7 @@ function LetsTalkAppContent() {
         walkieActiveOfferNonceRef.current = nonce;
         const pc = setupWalkiePeerConnection(nonce, meta);
         const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: false });
-        const tunedOfferSdp = optimizeOpusSdp(offer.sdp || '', isDeviceNetworkSlow());
+        const tunedOfferSdp = optimizeOpusSdp(offer.sdp || '', getDeviceNetworkProfile());
         await pc.setLocalDescription({ type: 'offer', sdp: tunedOfferSdp });
 
         if (!docExists) {
@@ -4229,7 +4317,7 @@ function LetsTalkAppContent() {
                   await pc.addIceCandidate(new RTCIceCandidate(ice)).catch(() => {});
                 }
                 const answer = await pc.createAnswer();
-                const tunedAnswerSdp = optimizeOpusSdp(answer.sdp || '', isDeviceNetworkSlow());
+                const tunedAnswerSdp = optimizeOpusSdp(answer.sdp || '', getDeviceNetworkProfile());
                 await pc.setLocalDescription({ type: 'answer', sdp: tunedAnswerSdp });
                 await updateDoc(roomRef, {
                   answerSdp: tunedAnswerSdp,
@@ -4604,15 +4692,22 @@ function LetsTalkAppContent() {
                           key={item.id}
                           className="bg-white px-2 py-2.5 flex items-center justify-between gap-3"
                         >
-                          <div className="flex items-center gap-3.5 min-w-0">
+                          <div className="flex items-center gap-3.5 min-w-0 flex-1">
                             <div
                               className={`w-11 h-11 rounded-full ${item.avatarColor} text-white font-bold text-lg flex items-center justify-center shrink-0`}
                             >
                               {item.initial}
                             </div>
-                            <div className="min-w-0">
-                              <div className="text-[15px] font-bold text-[#111827] truncate">
-                                {item.contactName}
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="text-[15px] font-bold text-[#111827] truncate">
+                                  {item.contactName}
+                                </span>
+                                {item.timeLabel && (
+                                  <span className="text-[11px] font-semibold text-[#64748B] whitespace-nowrap shrink-0 tabular-nums">
+                                    {formatTimeWithAmPm(item.timeLabel)}
+                                  </span>
+                                )}
                               </div>
                               <div className="flex items-center gap-1.5 text-xs text-[#526074] truncate mt-0.5">
                                 {item.callType === 'incoming' ? (
@@ -4620,13 +4715,11 @@ function LetsTalkAppContent() {
                                 ) : (
                                   <PhoneOutgoing className="w-3.5 h-3.5 text-[#0066FF] shrink-0" />
                                 )}
-                                <span className="font-mono text-[#0066FF] font-semibold">
+                                <span className="font-mono text-[#0066FF] font-semibold truncate">
                                   {formatUsername(item.username)}
                                 </span>
-                                <span>•</span>
-                                <span className="capitalize">{item.callType}</span>
-                                <span>•</span>
-                                <span>{item.timeLabel}</span>
+                                <span className="shrink-0">•</span>
+                                <span className="capitalize shrink-0">{item.callType}</span>
                               </div>
                             </div>
                           </div>
@@ -6848,7 +6941,9 @@ function LetsTalkAppContent() {
                   )}
                   <span>
                     {callStatus === 'connected'
-                      ? isUltraLiteActive
+                      ? adaptiveCallProfile === 'ultralow'
+                        ? 'Connected • Ultra-Low Data'
+                        : adaptiveCallProfile === 'lowdata'
                         ? 'Connected • Low-Data Mode'
                         : 'Connected • HD Voice'
                       : callStatus === 'failed'
@@ -7057,7 +7152,13 @@ function LetsTalkAppContent() {
                           }`}
                         >
                           {callStatus === 'connected'
-                            ? `${formatCallDuration(callSeconds)}${isUltraLiteActive ? ' • Low-Data' : ''}`
+                            ? `${formatCallDuration(callSeconds)}${
+                                adaptiveCallProfile === 'ultralow'
+                                  ? ' • Ultra-Low'
+                                  : adaptiveCallProfile === 'lowdata'
+                                  ? ' • Low-Data'
+                                  : ''
+                              }`
                             : callStatus === 'failed'
                             ? 'Failed'
                             : 'Ringing...'}

@@ -9,6 +9,7 @@ import {
 import {
   doc,
   getDoc,
+  getDocs,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -73,6 +74,8 @@ import {
   Pencil,
   Copy,
   Radio,
+  EyeOff,
+  ChevronUp,
 } from 'lucide-react';
 
 type BottomTab = 'home' | 'profile' | 'contacts' | 'talkie' | 'chat';
@@ -240,6 +243,42 @@ const TAKEN_USERNAMES_REGISTRY_KEY = 'letstalk_taken_usernames_registry_v2';
 const CALL_HISTORY_STORAGE_KEY = 'letstalk_call_history_v2';
 const APP_NOTIFICATIONS_STORAGE_KEY = 'letstalk_app_notifications_v1';
 const PINNED_CONTACTS_STORAGE_KEY = 'letstalk_pinned_contacts_v1';
+const CHAT_THREADS_STORAGE_KEY = 'letstalk_chat_threads_v1';
+
+function loadChatThreads(): Record<string, ChatMessage[]> {
+  try {
+    const raw = localStorage.getItem(CHAT_THREADS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, ChatMessage[]>;
+      }
+    }
+  } catch {
+    // Ignore storage read error
+  }
+  return {};
+}
+
+function saveChatThreads(threads: Record<string, ChatMessage[]>) {
+  try {
+    const sanitized: Record<string, ChatMessage[]> = {};
+    Object.entries(threads).forEach(([uname, msgs]) => {
+      if (!Array.isArray(msgs)) return;
+      sanitized[uname] = msgs.slice(-500).map((m) => ({
+        id: m.id,
+        sender: m.sender,
+        text: m.text,
+        time: m.time,
+        ...(m.attachmentName ? { attachmentName: m.attachmentName } : {}),
+        ...(m.attachmentType ? { attachmentType: m.attachmentType } : {}),
+      }));
+    });
+    localStorage.setItem(CHAT_THREADS_STORAGE_KEY, JSON.stringify(sanitized));
+  } catch {
+    // Ignore storage write error
+  }
+}
 
 function loadPinnedContacts(): string[] {
   try {
@@ -610,12 +649,32 @@ function LetsTalkAppContent() {
   const [isSearchingCloudUser, setIsSearchingCloudUser] = useState(false);
   const [recentlyAddedUsername, setRecentlyAddedUsername] = useState<string | null>(null);
 
-  // Chat messages state keyed by contact @username
-  const [chatThreads, setChatThreads] = useState<Record<string, ChatMessage[]>>({});
+  // Chat messages state keyed by contact @username (WhatsApp-style local device storage + Firestore relay-and-delete)
+  const [chatThreads, setChatThreads] = useState<Record<string, ChatMessage[]>>(() =>
+    loadChatThreads()
+  );
+  const [chatRoomPreviews, setChatRoomPreviews] = useState<
+    Record<string, { text: string; time: string }>
+  >({});
   const [activeChatContact, setActiveChatContact] = useState<ContactItem | null>(null);
   const [chatInputText, setChatInputText] = useState('');
+  const [isVanishMode, setIsVanishMode] = useState(false);
+  const [vanishMessages, setVanishMessages] = useState<ChatMessage[]>([]);
+  const [vanishPullPx, setVanishPullPx] = useState(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const chatTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const chatSwipeStartYRef = useRef<number | null>(null);
+  const activeChatRoomMetaRef = useRef<{
+    roomId: string;
+    user1Uid: string;
+    user2Uid: string;
+    user1Username: string;
+    user2Username: string;
+    partnerUsername: string;
+  } | null>(null);
+  const vanishMessageIdsRef = useRef<string[]>([]);
+  const deliveredRelayIdsRef = useRef<Set<string>>(new Set());
 
   const [appNotifications, setAppNotifications] = useState<AppNotification[]>(() =>
     loadAppNotifications()
@@ -2492,28 +2551,449 @@ function LetsTalkAppContent() {
           avatarColor: 'bg-[#0066FF]',
         });
 
-  const handleSendChatMessage = (e?: React.FormEvent) => {
+  // Persist permanent chat threads to localStorage whenever updated
+  useEffect(() => {
+    saveChatThreads(chatThreads);
+  }, [chatThreads]);
+
+  // WhatsApp-style Relay-and-Delete helper:
+  // Saves incoming relayed messages permanently to this device's localStorage,
+  // then immediately deletes the delivered relay envelopes from Firestore so server storage stays near zero.
+  const ingestAndPurgeRelayedMessages = (
+    roomId: string,
+    partnerUsername: string,
+    relayedDocs: Array<{
+      id: string;
+      sender: 'me' | 'them';
+      senderUid: string;
+      text: string;
+      time: string;
+    }>
+  ) => {
+    if (!firebaseUser || !partnerUsername || relayedDocs.length === 0) return;
+
+    const cleanPartner = sanitizeUsername(partnerUsername);
+    if (!cleanPartner) return;
+
+    const toMerge: ChatMessage[] = relayedDocs.map(({ id, sender, text, time }) => ({
+      id,
+      sender,
+      text,
+      time,
+    }));
+
+    setChatThreads((prev) => {
+      const existing = prev[cleanPartner] || [];
+      const existingIds = new Set(existing.map((m) => m.id));
+      const newlyAdded = toMerge.filter((m) => !existingIds.has(m.id));
+      if (newlyAdded.length === 0) return prev;
+      const next = {
+        ...prev,
+        [cleanPartner]: [...existing, ...newlyAdded],
+      };
+      // Flush immediately to localStorage before deleting relay copies from Firestore
+      saveChatThreads(next);
+      return next;
+    });
+
+    // Only the recipient deletes delivered relay messages from Firestore
+    const incomingToPurge = relayedDocs.filter(
+      (m) => m.senderUid !== firebaseUser.uid && !deliveredRelayIdsRef.current.has(m.id)
+    );
+    if (incomingToPurge.length > 0) {
+      incomingToPurge.forEach((m) => deliveredRelayIdsRef.current.add(m.id));
+      window.setTimeout(() => {
+        incomingToPurge.forEach((m) => {
+          deleteDoc(doc(db, 'chats', roomId, 'messages', m.id)).catch(() => {
+            deliveredRelayIdsRef.current.delete(m.id);
+          });
+        });
+      }, 250);
+    }
+  };
+
+  // Background WhatsApp-style inbox drainer:
+  // Whenever any chat room updates (on login or when a friend sends a message), pull undelivered
+  // messages into this device's localStorage and immediately wipe them from Firestore.
+  useEffect(() => {
+    if (!firebaseUser) {
+      setChatRoomPreviews({});
+      return;
+    }
+
+    const previews1: Record<string, { text: string; time: string }> = {};
+    const previews2: Record<string, { text: string; time: string }> = {};
+    const mergePreviews = () => setChatRoomPreviews({ ...previews1, ...previews2 });
+
+    const drainRoomInbox = async (
+      roomId: string,
+      roleField: 'user1Uid' | 'user2Uid',
+      partnerUsername: string
+    ) => {
+      // Skip background fetch if this chat window is already open (active listener handles it live)
+      if (activeChatRoomMetaRef.current?.roomId === roomId) return;
+      try {
+        const msgsSnap = await getDocs(
+          query(
+            collection(db, 'chats', roomId, 'messages'),
+            where(roleField, '==', firebaseUser.uid)
+          )
+        );
+        const normalIncoming = msgsSnap.docs
+          .map((d) => {
+            const data = d.data();
+            const ts =
+              data.createdAt && typeof data.createdAt.toMillis === 'function'
+                ? data.createdAt.toMillis()
+                : Date.now();
+            return {
+              id: d.id,
+              sender: (data.senderUid === firebaseUser.uid ? 'me' : 'them') as 'me' | 'them',
+              senderUid: String(data.senderUid || ''),
+              text: String(data.text || ''),
+              time: String(data.timeLabel || ''),
+              isVanish: data.isVanish === true,
+              ts,
+            };
+          })
+          .filter((m) => !m.isVanish && m.senderUid !== firebaseUser.uid)
+          .sort((a, b) => a.ts - b.ts);
+
+        if (normalIncoming.length > 0) {
+          ingestAndPurgeRelayedMessages(roomId, partnerUsername, normalIncoming);
+        }
+      } catch {
+        // Ignore transient offline errors; messages will be drained next time user connects
+      }
+    };
+
+    const q1 = query(collection(db, 'chats'), where('user1Uid', '==', firebaseUser.uid));
+    const q2 = query(collection(db, 'chats'), where('user2Uid', '==', firebaseUser.uid));
+
+    const unsub1 = onSnapshot(
+      q1,
+      (snap) => {
+        Object.keys(previews1).forEach((k) => delete previews1[k]);
+        snap.docs.forEach((d) => {
+          const data = d.data();
+          const partner = sanitizeUsername(String(data.user2Username || ''));
+          if (partner) {
+            if (data.lastMessageText) {
+              previews1[partner] = {
+                text: String(data.lastMessageText),
+                time: String(data.lastMessageTime || ''),
+              };
+            }
+            void drainRoomInbox(d.id, 'user1Uid', partner);
+          }
+        });
+        mergePreviews();
+      },
+      () => {}
+    );
+
+    const unsub2 = onSnapshot(
+      q2,
+      (snap) => {
+        Object.keys(previews2).forEach((k) => delete previews2[k]);
+        snap.docs.forEach((d) => {
+          const data = d.data();
+          const partner = sanitizeUsername(String(data.user1Username || ''));
+          if (partner) {
+            if (data.lastMessageText) {
+              previews2[partner] = {
+                text: String(data.lastMessageText),
+                time: String(data.lastMessageTime || ''),
+              };
+            }
+            void drainRoomInbox(d.id, 'user2Uid', partner);
+          }
+        });
+        mergePreviews();
+      },
+      () => {}
+    );
+
+    return () => {
+      unsub1();
+      unsub2();
+    };
+  }, [firebaseUser]);
+
+  const purgeVanishMessages = (disableCloudFlag: boolean) => {
+    setVanishMessages([]);
+    const meta = activeChatRoomMetaRef.current;
+    const idsToDelete = [...vanishMessageIdsRef.current];
+    vanishMessageIdsRef.current = [];
+
+    if (meta && firebaseUser) {
+      idsToDelete.forEach((msgId) => {
+        deleteDoc(doc(db, 'chats', meta.roomId, 'messages', msgId)).catch(() => {});
+      });
+      if (disableCloudFlag) {
+        updateDoc(doc(db, 'chats', meta.roomId), {
+          vanishMode: false,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+    }
+  };
+
+  const ensureChatRoomCreated = async (meta: {
+    roomId: string;
+    user1Uid: string;
+    user2Uid: string;
+    user1Username: string;
+    user2Username: string;
+  }) => {
+    const roomRef = doc(db, 'chats', meta.roomId);
+    const snap = await getDoc(roomRef);
+    if (!snap.exists()) {
+      await setDoc(roomRef, {
+        user1Uid: meta.user1Uid,
+        user2Uid: meta.user2Uid,
+        user1Username: meta.user1Username,
+        user2Username: meta.user2Username,
+        vanishMode: false,
+        lastMessageText: '',
+        lastMessageTime: '',
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return roomRef;
+  };
+
+  const toggleVanishMode = async (nextState: boolean) => {
+    playTapSound(nextState ? 620 : 880, nextState ? 980 : 660);
+    setVanishPullPx(0);
+    setIsVanishMode(nextState);
+
+    if (!nextState) {
+      purgeVanishMessages(true);
+      return;
+    }
+
+    const meta = activeChatRoomMetaRef.current;
+    if (meta && firebaseUser) {
+      try {
+        const roomRef = await ensureChatRoomCreated(meta);
+        await updateDoc(roomRef, {
+          vanishMode: true,
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Vanish mode still operates locally if cloud update fails
+      }
+    }
+  };
+
+  // Real-time Firestore listener for the currently open Chat conversation (Permanent + Vanish)
+  useEffect(() => {
+    if (!activeChatContact) {
+      purgeVanishMessages(true);
+      activeChatRoomMetaRef.current = null;
+      setIsVanishMode(false);
+      setVanishPullPx(0);
+      return;
+    }
+
+    setIsVanishMode(false);
+    setVanishMessages([]);
+    setVanishPullPx(0);
+    vanishMessageIdsRef.current = [];
+
+    if (!firebaseUser) return;
+
+    const cleanMyUname = sanitizeUsername(myUsername);
+    const cleanPartnerUname = sanitizeUsername(activeChatContact.username);
+    if (cleanMyUname.length < 3 || cleanPartnerUname.length < 3) return;
+
+    let cancelled = false;
+    let unsubRoom: (() => void) | null = null;
+    let unsubMsgs: (() => void) | null = null;
+
+    (async () => {
+      try {
+        const partnerSnap = await getDoc(doc(db, 'usernames', cleanPartnerUname));
+        if (cancelled || !partnerSnap.exists() || !partnerSnap.data()?.uid) return;
+        const partnerUid = String(partnerSnap.data().uid);
+        if (partnerUid === firebaseUser.uid) return;
+
+        const isUser1 = firebaseUser.uid < partnerUid;
+        const user1Uid = isUser1 ? firebaseUser.uid : partnerUid;
+        const user2Uid = isUser1 ? partnerUid : firebaseUser.uid;
+        const user1Username = isUser1 ? cleanMyUname : cleanPartnerUname;
+        const user2Username = isUser1 ? cleanPartnerUname : cleanMyUname;
+        const roomId = `${user1Uid}_${user2Uid}`;
+
+        const meta = {
+          roomId,
+          user1Uid,
+          user2Uid,
+          user1Username,
+          user2Username,
+          partnerUsername: cleanPartnerUname,
+        };
+        activeChatRoomMetaRef.current = meta;
+
+        const roomRef = doc(db, 'chats', roomId);
+        unsubRoom = onSnapshot(
+          roomRef,
+          (snap) => {
+            if (cancelled || !snap.exists()) return;
+            const remoteVanish = snap.data()?.vanishMode === true;
+            setIsVanishMode((prev) => {
+              if (prev && !remoteVanish) {
+                setVanishMessages([]);
+                vanishMessageIdsRef.current = [];
+              }
+              return remoteVanish;
+            });
+          },
+          () => {}
+        );
+
+        const roleField = isUser1 ? 'user1Uid' : 'user2Uid';
+        const msgsQuery = query(
+          collection(db, 'chats', roomId, 'messages'),
+          where(roleField, '==', firebaseUser.uid)
+        );
+
+        unsubMsgs = onSnapshot(
+          msgsQuery,
+          (snap) => {
+            if (cancelled) return;
+            const docs = snap.docs
+              .map((d) => {
+                const data = d.data();
+                const ts =
+                  data.createdAt && typeof data.createdAt.toMillis === 'function'
+                    ? data.createdAt.toMillis()
+                    : Date.now();
+                return {
+                  id: d.id,
+                  sender: (data.senderUid === firebaseUser.uid ? 'me' : 'them') as 'me' | 'them',
+                  senderUid: String(data.senderUid || ''),
+                  text: String(data.text || ''),
+                  time: String(data.timeLabel || ''),
+                  isVanish: data.isVanish === true,
+                  ts,
+                };
+              })
+              .sort((a, b) => a.ts - b.ts);
+
+            const permanentDocs = docs.filter((m) => !m.isVanish);
+            const tempVanishDocs = docs.filter((m) => m.isVanish);
+            vanishMessageIdsRef.current = tempVanishDocs.map((m) => m.id);
+            setVanishMessages(
+              tempVanishDocs.map(({ id, sender, text, time }) => ({ id, sender, text, time }))
+            );
+
+            // Merge incoming relayed messages into local device storage and purge delivered copies from Firestore
+            if (permanentDocs.length > 0) {
+              ingestAndPurgeRelayedMessages(roomId, cleanPartnerUname, permanentDocs);
+            }
+          },
+          () => {}
+        );
+      } catch {
+        // Fallback smoothly to local saved threads
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (unsubRoom) unsubRoom();
+      if (unsubMsgs) unsubMsgs();
+      purgeVanishMessages(true);
+      activeChatRoomMetaRef.current = null;
+    };
+  }, [activeChatContact, firebaseUser, myUsername]);
+
+  // Auto-scroll chat conversation to newest message
+  useEffect(() => {
+    if (!activeChatContact || !chatScrollRef.current) return;
+    chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+  }, [activeChatContact, chatThreads, vanishMessages, isVanishMode]);
+
+  const handleSendChatMessage = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    const trimmed = chatInputText.trim();
+    const trimmed = chatInputText.trim().slice(0, 4000);
     if (!trimmed) return;
 
     playTapSound();
     const uname = sanitizeUsername(currentChatPartner.username);
     const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const msgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const myMsg: ChatMessage = {
-      id: `${Date.now()}_me`,
+      id: msgId,
       sender: 'me',
       text: trimmed,
       time: nowTime,
     };
 
-    setChatThreads((prev) => ({
-      ...prev,
-      [uname]: [...(prev[uname] || []), myMsg],
-    }));
     setChatInputText('');
     if (chatTextareaRef.current) {
       chatTextareaRef.current.style.height = 'auto';
+    }
+
+    if (isVanishMode) {
+      // Temporary Vanish Mode message: NEVER written to permanent chatThreads or localStorage
+      setVanishMessages((prev) => [...prev, myMsg]);
+      const meta = activeChatRoomMetaRef.current;
+      if (meta && firebaseUser) {
+        try {
+          await ensureChatRoomCreated(meta);
+          vanishMessageIdsRef.current = [...vanishMessageIdsRef.current, msgId];
+          await setDoc(doc(db, 'chats', meta.roomId, 'messages', msgId), {
+            user1Uid: meta.user1Uid,
+            user2Uid: meta.user2Uid,
+            senderUid: firebaseUser.uid,
+            text: trimmed,
+            timeLabel: nowTime,
+            isVanish: true,
+            createdAt: serverTimestamp(),
+          });
+        } catch {
+          // Keep temporary local message until user exits Vanish Mode
+        }
+      }
+      return;
+    }
+
+    // WhatsApp-style permanent chat:
+    // Save immediately to this device's localStorage; send through Firestore ONLY as a temporary relay
+    // which the recipient deletes from Firestore the moment they receive and save it locally.
+    setChatThreads((prev) => {
+      const next = {
+        ...prev,
+        [uname]: [...(prev[uname] || []), myMsg],
+      };
+      saveChatThreads(next);
+      return next;
+    });
+
+    const meta = activeChatRoomMetaRef.current;
+    if (meta && firebaseUser) {
+      try {
+        const roomRef = await ensureChatRoomCreated(meta);
+        await setDoc(doc(db, 'chats', meta.roomId, 'messages', msgId), {
+          user1Uid: meta.user1Uid,
+          user2Uid: meta.user2Uid,
+          senderUid: firebaseUser.uid,
+          text: trimmed,
+          timeLabel: nowTime,
+          isVanish: false,
+          createdAt: serverTimestamp(),
+        });
+        await updateDoc(roomRef, {
+          lastMessageText: '',
+          lastMessageTime: nowTime,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `chats/${meta.roomId}/messages/${msgId}`);
+      }
     }
   };
 
@@ -2538,10 +3018,14 @@ function LetsTalkAppContent() {
       attachmentType: isImage ? 'image' : isVideo ? 'video' : 'file',
     };
 
-    setChatThreads((prev) => ({
-      ...prev,
-      [uname]: [...(prev[uname] || []), fileMsg],
-    }));
+    if (isVanishMode) {
+      setVanishMessages((prev) => [...prev, fileMsg]);
+    } else {
+      setChatThreads((prev) => ({
+        ...prev,
+        [uname]: [...(prev[uname] || []), fileMsg],
+      }));
+    }
     e.target.value = '';
   };
 
@@ -3434,15 +3918,8 @@ function LetsTalkAppContent() {
       {/* Main Header: Visible across Home, Contacts, Chat, and Profile */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-blue-100">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 pt-3.5 pb-3 flex items-center justify-between gap-3">
-          {/* Left: LetsTalk Logo & Subtitle */}
-          <button
-            type="button"
-            onClick={() => {
-              setActiveScreen('main');
-              setActiveTab('home');
-            }}
-            className="flex items-center gap-3 text-left cursor-pointer shrink-0 min-w-0"
-          >
+          {/* Left: LetsTalk Logo & Subtitle (Non-clickable brand identity) */}
+          <div className="flex items-center gap-3 text-left shrink-0 min-w-0 select-none">
             <LetsTalkLogo />
             <div className="min-w-0">
               <div className="text-[21px] sm:text-[22px] leading-tight font-extrabold tracking-tight truncate">
@@ -3453,7 +3930,7 @@ function LetsTalkAppContent() {
                 Talk Freely, Stay Connected
               </div>
             </div>
-          </button>
+          </div>
 
           {/* Desktop Navigation Links: Home | Contacts | Talkie | Chat | Profile */}
           <nav className="hidden md:flex items-center gap-6 text-sm font-semibold text-slate-600">
@@ -4067,7 +4544,7 @@ function LetsTalkAppContent() {
             >
               <div className="flex items-center justify-between px-1">
                 <div>
-                  <h2 className="text-xl font-extrabold text-[#111827]">Walkie-Talkie</h2>
+                  <h2 className="text-xl font-extrabold text-[#111827]">Talkie</h2>
                   <p className="text-xs font-medium text-[#526074]">
                     Tap a contact, press &amp; hold the mic to speak live
                   </p>
@@ -4088,7 +4565,7 @@ function LetsTalkAppContent() {
                     <Radio className="w-8 h-8" />
                   </div>
                   <h3 className="mt-4 text-lg font-extrabold text-[#111827]">
-                    No contacts for Walkie-Talkie yet
+                    No contacts for Talkie yet
                   </h3>
                   <p className="mt-1 text-sm text-[#526074]">
                     Add a friend first, then tap their name here for instant press-and-hold live voice chat.
@@ -4463,8 +4940,15 @@ function LetsTalkAppContent() {
               ) : (
                 <div className="space-y-2.5">
                   {contacts.map((contact) => {
-                    const thread = chatThreads[sanitizeUsername(contact.username)] || [];
+                    const cleanUname = sanitizeUsername(contact.username);
+                    const thread = chatThreads[cleanUname] || [];
                     const lastMsg = thread.length > 0 ? thread[thread.length - 1] : null;
+                    const cloudPreview = chatRoomPreviews[cleanUname];
+                    const previewText = lastMsg
+                      ? lastMsg.text || `Shared ${lastMsg.attachmentType || 'attachment'}`
+                      : cloudPreview?.text || 'Tap to open chat';
+                    const previewTime = lastMsg?.time || cloudPreview?.time || '';
+
                     return (
                       <button
                         key={contact.id}
@@ -4477,11 +4961,20 @@ function LetsTalkAppContent() {
                         className="w-full text-left bg-white hover:bg-[#F8FAFF] rounded-[20px] px-4 py-3.5 border border-blue-100 flex items-center justify-between gap-3 transition-colors cursor-pointer"
                       >
                         <div className="flex items-center gap-3.5 min-w-0">
-                          <div
-                            className={`w-12 h-12 rounded-full ${contact.avatarColor} text-white font-bold text-xl flex items-center justify-center shrink-0`}
-                          >
-                            {contact.initial}
-                          </div>
+                          {contactPhotos[cleanUname] ? (
+                            <img
+                              src={contactPhotos[cleanUname]}
+                              alt={contact.name}
+                              referrerPolicy="no-referrer"
+                              className="w-12 h-12 rounded-full object-cover shrink-0 border border-blue-100"
+                            />
+                          ) : (
+                            <div
+                              className={`w-12 h-12 rounded-full ${contact.avatarColor} text-white font-bold text-xl flex items-center justify-center shrink-0`}
+                            >
+                              {contact.initial}
+                            </div>
+                          )}
                           <div className="min-w-0">
                             <div className="text-base font-bold text-[#111827] truncate">
                               {contact.name}
@@ -4490,17 +4983,15 @@ function LetsTalkAppContent() {
                               {formatUsername(contact.username)}
                             </div>
                             <div className="text-xs text-[#64748B] truncate mt-0.5">
-                              {lastMsg
-                                ? lastMsg.text || `Shared ${lastMsg.attachmentType || 'attachment'}`
-                                : 'Tap to open chat'}
+                              {previewText}
                             </div>
                           </div>
                         </div>
 
                         <div className="flex flex-col items-end gap-1 shrink-0">
-                          {lastMsg && (
+                          {previewTime && (
                             <span className="text-[11px] font-semibold text-[#64748B]">
-                              {lastMsg.time}
+                              {previewTime}
                             </span>
                           )}
                           <span className="w-9 h-9 rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
@@ -4513,224 +5004,430 @@ function LetsTalkAppContent() {
                 </div>
               )}
 
-              {/* Active Chat Conversation Overlay: Automatically slides in from Right to Left when a contact is clicked */}
+              {/* Active Chat Conversation Overlay: Persistent Chat + Swipe-Up Vanish Mode */}
               <AnimatePresence>
-                {activeChatContact && (
-                  <motion.div
-                    key={`chat-room-${activeChatContact.username}`}
-                    initial={{ x: '100%' }}
-                    animate={{ x: 0 }}
-                    exit={{ x: '100%' }}
-                    transition={{ type: 'tween', duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
-                    className="fixed inset-0 z-50 h-[100dvh] bg-white flex flex-col shadow-2xl overflow-hidden"
-                  >
-                    {/* Top App Bar */}
-                    <div className="bg-white border-b border-[#E5E7EB] px-3 py-2.5 flex items-center justify-between gap-2 shrink-0">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <button
-                          type="button"
-                          onClick={() => setActiveChatContact(null)}
-                          aria-label="Back to chat contacts"
-                          className="w-9 h-9 rounded-full hover:bg-slate-100 flex items-center justify-center text-[#5F6368] shrink-0 cursor-pointer"
-                        >
-                          <ArrowLeft className="w-6 h-6" strokeWidth={2} />
-                        </button>
+                {activeChatContact && (() => {
+                  const activeCleanUname = sanitizeUsername(activeChatContact.username);
+                  const activePhotoUrl = contactPhotos[activeCleanUname];
+                  const visibleMessages = isVanishMode
+                    ? vanishMessages
+                    : chatThreads[activeCleanUname] || [];
+                  const pullRatio = Math.min(vanishPullPx / 62, 1);
 
-                        <div
-                          className={`w-10 h-10 rounded-full ${activeChatContact.avatarColor} text-white font-bold text-base flex items-center justify-center shrink-0 overflow-hidden`}
-                        >
-                          {activeChatContact.initial}
-                        </div>
+                  return (
+                    <motion.div
+                      key={`chat-room-${activeChatContact.username}`}
+                      initial={{ x: '100%' }}
+                      animate={{ x: 0 }}
+                      exit={{ x: '100%' }}
+                      transition={{ type: 'tween', duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+                      className={`fixed inset-0 z-50 h-[100dvh] flex flex-col shadow-2xl overflow-hidden transition-colors duration-300 ${
+                        isVanishMode ? 'bg-[#0B1120] text-white' : 'bg-white text-[#202124]'
+                      }`}
+                    >
+                      {/* Top App Bar */}
+                      <div
+                        className={`border-b px-3 py-2.5 flex items-center justify-between gap-2 shrink-0 transition-colors duration-300 ${
+                          isVanishMode
+                            ? 'bg-[#0F172A] border-slate-800'
+                            : 'bg-white border-[#E5E7EB]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isVanishMode) purgeVanishMessages(true);
+                              setIsVanishMode(false);
+                              setActiveChatContact(null);
+                            }}
+                            aria-label="Back to chat contacts"
+                            className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                              isVanishMode
+                                ? 'text-slate-300 hover:bg-slate-800'
+                                : 'text-[#5F6368] hover:bg-slate-100'
+                            }`}
+                          >
+                            <ArrowLeft className="w-6 h-6" strokeWidth={2} />
+                          </button>
 
-                        <div className="min-w-0">
-                          <div className="text-[18px] font-bold text-[#202124] truncate leading-tight">
-                            {activeChatContact.name}
-                          </div>
-                          <div className="flex items-center gap-1.5 mt-0.5">
-                            <span className="w-2 h-2 rounded-full bg-[#10B981] shrink-0" />
-                            <span className="text-[13px] text-[#5F6368] truncate">
-                              Online • {formatUsername(activeChatContact.username)}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => startAudioCall(activeChatContact)}
-                          aria-label="Call"
-                          className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-[#5F6368] cursor-pointer"
-                        >
-                          <Phone className="w-5 h-5" strokeWidth={2} />
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => startVideoCall(activeChatContact)}
-                          aria-label="Video Call"
-                          className="relative w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-[#5F6368] cursor-pointer"
-                        >
-                          <Video className="w-5 h-5" strokeWidth={2} />
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Messages Conversation Area */}
-                    <div className="flex-1 overflow-y-auto px-4 pt-6 pb-2 flex flex-col justify-end space-y-3 bg-white max-w-2xl w-full mx-auto">
-                      {/* Date Pill */}
-                      <div className="flex justify-center my-1">
-                        <span className="px-3.5 py-1 rounded-full bg-[#7A8086] text-white text-[12px] font-semibold">
-                          Today
-                        </span>
-                      </div>
-
-                      {/* Dynamic Messages for the Selected Contact */}
-                      {(chatThreads[sanitizeUsername(activeChatContact.username)] || []).length ===
-                      0 ? (
-                        <div className="py-6 text-center space-y-1">
-                          <p className="text-sm font-semibold text-[#5F6368]">
-                            Start a conversation with {activeChatContact.name}
-                          </p>
-                          <p className="text-xs text-[#80868B]">
-                            Messages, photos, videos, and files are end-to-end encrypted
-                          </p>
-                        </div>
-                      ) : (
-                        (chatThreads[sanitizeUsername(activeChatContact.username)] || []).map(
-                          (msg) => (
+                          {activePhotoUrl ? (
+                            <img
+                              src={activePhotoUrl}
+                              alt={activeChatContact.name}
+                              referrerPolicy="no-referrer"
+                              className="w-10 h-10 rounded-full object-cover shrink-0 border border-blue-100"
+                            />
+                          ) : (
                             <div
-                              key={msg.id}
-                              className={`flex flex-col ${
-                                msg.sender === 'me' ? 'items-end' : 'items-start'
-                              } space-y-1`}
+                              className={`w-10 h-10 rounded-full ${activeChatContact.avatarColor} text-white font-bold text-base flex items-center justify-center shrink-0 overflow-hidden`}
                             >
-                              <div className="flex items-center gap-1.5 max-w-[85%]">
+                              {activeChatContact.initial}
+                            </div>
+                          )}
+
+                          <div className="min-w-0">
+                            <div
+                              className={`text-[18px] font-bold truncate leading-tight ${
+                                isVanishMode ? 'text-white' : 'text-[#202124]'
+                              }`}
+                            >
+                              {activeChatContact.name}
+                            </div>
+                            <div className="flex items-center gap-1.5 mt-0.5">
+                              {isVanishMode ? (
+                                <>
+                                  <EyeOff className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                                  <span className="text-[12px] font-bold text-indigo-300 truncate">
+                                    Vanish Mode • Auto-deletes on exit
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  <span className="w-2 h-2 rounded-full bg-[#10B981] shrink-0" />
+                                  <span className="text-[13px] text-[#5F6368] truncate">
+                                    Online • {formatUsername(activeChatContact.username)}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          {isVanishMode ? (
+                            <button
+                              type="button"
+                              onClick={() => toggleVanishMode(false)}
+                              className="px-3 py-1.5 rounded-full bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-indigo-200 text-xs font-bold cursor-pointer transition-colors"
+                            >
+                              Turn off
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => startAudioCall(activeChatContact)}
+                                aria-label="Call"
+                                className="w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-[#5F6368] cursor-pointer"
+                              >
+                                <Phone className="w-5 h-5" strokeWidth={2} />
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => startVideoCall(activeChatContact)}
+                                aria-label="Video Call"
+                                className="relative w-10 h-10 rounded-full hover:bg-slate-100 flex items-center justify-center text-[#5F6368] cursor-pointer"
+                              >
+                                <Video className="w-5 h-5" strokeWidth={2} />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Messages Conversation Area (Swipe UP from bottom to toggle Vanish Mode) */}
+                      <div
+                        ref={chatScrollRef}
+                        onTouchStart={(e) => {
+                          const el = chatScrollRef.current;
+                          if (!el) return;
+                          const nearBottom =
+                            el.scrollHeight - el.scrollTop - el.clientHeight <= 40;
+                          if (nearBottom) {
+                            chatSwipeStartYRef.current = e.touches[0].clientY;
+                          } else {
+                            chatSwipeStartYRef.current = null;
+                          }
+                        }}
+                        onTouchMove={(e) => {
+                          if (chatSwipeStartYRef.current === null) return;
+                          const dy = chatSwipeStartYRef.current - e.touches[0].clientY;
+                          if (dy > 8) {
+                            setVanishPullPx(Math.min(dy, 100));
+                          } else if (dy < 0) {
+                            setVanishPullPx(0);
+                          }
+                        }}
+                        onTouchEnd={() => {
+                          if (vanishPullPx >= 62) {
+                            void toggleVanishMode(!isVanishMode);
+                          } else {
+                            setVanishPullPx(0);
+                          }
+                          chatSwipeStartYRef.current = null;
+                        }}
+                        onTouchCancel={() => {
+                          setVanishPullPx(0);
+                          chatSwipeStartYRef.current = null;
+                        }}
+                        className={`flex-1 overflow-y-auto px-4 pt-5 pb-3 flex flex-col max-w-2xl w-full mx-auto transition-colors duration-300 ${
+                          isVanishMode ? 'bg-[#0B1120]' : 'bg-white'
+                        }`}
+                      >
+                        <div className="mt-auto space-y-3">
+                          {/* Mode / Date Header Pill */}
+                          <div className="flex justify-center my-1">
+                            {isVanishMode ? (
+                              <div className="text-center space-y-1.5 py-3 px-4 rounded-2xl bg-indigo-950/60 border border-indigo-500/30 max-w-xs">
+                                <div className="inline-flex items-center gap-1.5 text-indigo-300 text-xs font-extrabold uppercase tracking-wider">
+                                  <EyeOff className="w-4 h-4" />
+                                  <span>Vanish Mode Active</span>
+                                </div>
+                                <p className="text-[11px] leading-relaxed text-slate-300">
+                                  Temporary chat. Messages are never saved and auto-delete when you leave or swipe up again.
+                                </p>
+                              </div>
+                            ) : (
+                              <span className="px-3.5 py-1 rounded-full bg-[#7A8086] text-white text-[12px] font-semibold">
+                                Saved Chat
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Dynamic Messages for Normal (Saved) OR Vanish (Temporary) Mode */}
+                          {visibleMessages.length === 0 ? (
+                            <div className="py-6 text-center space-y-1">
+                              <p
+                                className={`text-sm font-semibold ${
+                                  isVanishMode ? 'text-slate-200' : 'text-[#5F6368]'
+                                }`}
+                              >
+                                {isVanishMode
+                                  ? `Send a disappearing message to ${activeChatContact.name}`
+                                  : `Start a conversation with ${activeChatContact.name}`}
+                              </p>
+                              <p
+                                className={`text-xs ${
+                                  isVanishMode ? 'text-slate-400' : 'text-[#80868B]'
+                                }`}
+                              >
+                                {isVanishMode
+                                  ? 'Everything sent here disappears automatically when closed'
+                                  : 'Your messages are saved automatically'}
+                              </p>
+                            </div>
+                          ) : (
+                            visibleMessages.map((msg) => (
+                              <div
+                                key={msg.id}
+                                className={`flex flex-col ${
+                                  msg.sender === 'me' ? 'items-end' : 'items-start'
+                                } space-y-1`}
+                              >
+                                <div className="flex items-center gap-1.5 max-w-[85%]">
+                                  <div
+                                    className={`px-4 py-2.5 rounded-[22px] text-[16px] leading-snug break-words ${
+                                      isVanishMode
+                                        ? msg.sender === 'me'
+                                          ? 'bg-indigo-600 text-white'
+                                          : 'bg-slate-800 text-slate-100 border border-slate-700'
+                                        : msg.sender === 'me'
+                                        ? 'bg-[#E8F0FE] text-[#174EA6]'
+                                        : 'bg-[#F1F3F4] text-[#202124]'
+                                    }`}
+                                  >
+                                    {msg.attachmentUrl && msg.attachmentType === 'image' && (
+                                      <img
+                                        src={msg.attachmentUrl}
+                                        alt={msg.attachmentName || 'Shared photo'}
+                                        className="rounded-2xl max-h-60 w-auto object-cover mb-1.5"
+                                      />
+                                    )}
+                                    {msg.attachmentUrl && msg.attachmentType === 'video' && (
+                                      <video
+                                        src={msg.attachmentUrl}
+                                        controls
+                                        className="rounded-2xl max-h-60 w-auto mb-1.5"
+                                      />
+                                    )}
+                                    {msg.attachmentUrl && msg.attachmentType === 'file' && (
+                                      <a
+                                        href={msg.attachmentUrl}
+                                        download={msg.attachmentName}
+                                        className="flex items-center gap-2 font-semibold underline"
+                                      >
+                                        <Paperclip className="w-4 h-4 shrink-0" />
+                                        <span className="truncate max-w-[200px]">
+                                          {msg.attachmentName}
+                                        </span>
+                                      </a>
+                                    )}
+                                    {msg.text && <div>{msg.text}</div>}
+                                  </div>
+                                </div>
+
                                 <div
-                                  className={`px-4 py-2.5 rounded-[22px] text-[16px] leading-snug ${
-                                    msg.sender === 'me'
-                                      ? 'bg-[#E8F0FE] text-[#174EA6]'
-                                      : 'bg-[#F1F3F4] text-[#202124]'
+                                  className={`flex items-center gap-1 text-[11px] px-1 ${
+                                    isVanishMode ? 'text-slate-400' : 'text-[#5F6368]'
                                   }`}
                                 >
-                                  {msg.attachmentUrl && msg.attachmentType === 'image' && (
-                                    <img
-                                      src={msg.attachmentUrl}
-                                      alt={msg.attachmentName || 'Shared photo'}
-                                      className="rounded-2xl max-h-60 w-auto object-cover mb-1.5"
+                                  {msg.sender === 'me' && (
+                                    <CheckCheck
+                                      className={`w-3.5 h-3.5 ${
+                                        isVanishMode ? 'text-indigo-400' : 'text-[#5F6368]'
+                                      }`}
+                                      strokeWidth={2}
                                     />
                                   )}
-                                  {msg.attachmentUrl && msg.attachmentType === 'video' && (
-                                    <video
-                                      src={msg.attachmentUrl}
-                                      controls
-                                      className="rounded-2xl max-h-60 w-auto mb-1.5"
-                                    />
-                                  )}
-                                  {msg.attachmentUrl && msg.attachmentType === 'file' && (
-                                    <a
-                                      href={msg.attachmentUrl}
-                                      download={msg.attachmentName}
-                                      className="flex items-center gap-2 font-semibold underline"
-                                    >
-                                      <Paperclip className="w-4 h-4 shrink-0" />
-                                      <span className="truncate max-w-[200px]">
-                                        {msg.attachmentName}
-                                      </span>
-                                    </a>
-                                  )}
-                                  {msg.text && <div>{msg.text}</div>}
+                                  <span>
+                                    {isVanishMode
+                                      ? `Temporary • ${msg.time}`
+                                      : msg.sender === 'me'
+                                      ? `Saved • ${msg.time}`
+                                      : msg.time}
+                                  </span>
                                 </div>
                               </div>
+                            ))
+                          )}
 
-                              <div className="flex items-center gap-1 text-[12px] text-[#5F6368] px-1">
-                                {msg.sender === 'me' && (
-                                  <CheckCheck className="w-4 h-4 text-[#5F6368]" strokeWidth={2} />
-                                )}
-                                <span>
-                                  {msg.sender === 'me' ? `Delivered • ${msg.time}` : msg.time}
-                                </span>
-                              </div>
-                            </div>
-                          )
-                        )
-                      )}
-                    </div>
-
-                    {/* Compact Single-Row Bottom Composer Area (No <form>/<input> to suppress Android Chrome autofill bar) */}
-                    <div className="border-t border-[#E5E7EB] bg-white px-2.5 py-2 shrink-0 max-w-2xl w-full mx-auto">
-                      <input
-                        ref={fileInputRef}
-                        type="file"
-                        accept="image/*,video/*,*/*"
-                        onChange={handleFileShareChange}
-                        className="hidden"
-                      />
-
-                      <div className="flex items-end gap-2">
-                        {/* Left: Attach File / Image / Video */}
-                        <button
-                          type="button"
-                          onClick={() => fileInputRef.current?.click()}
-                          aria-label="Share file, image, or video"
-                          className="w-10 h-10 rounded-full text-[#5F6368] hover:bg-slate-100 hover:text-[#202124] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
-                        >
-                          <Paperclip className="w-5 h-5" strokeWidth={2} />
-                        </button>
-
-                        {/* Middle: Single-row auto-growing message box between Attach and Send */}
-                        <div className="flex-1 min-w-0 bg-[#F4F6F9] focus-within:bg-[#EEF2F7] rounded-[22px] px-3.5 py-2 flex items-center">
-                          <textarea
-                            ref={chatTextareaRef}
-                            rows={1}
-                            value={chatInputText}
-                            onChange={(e) => {
-                              setChatInputText(e.target.value);
-                              e.target.style.height = 'auto';
-                              e.target.style.height = `${Math.min(e.target.scrollHeight, 108)}px`;
+                          {/* Bottom Swipe-Up Pull Indicator for Vanish Mode */}
+                          <div
+                            className="pt-4 pb-1 flex flex-col items-center justify-center select-none"
+                            style={{
+                              transform: `translateY(${-Math.min(vanishPullPx * 0.35, 22)}px)`,
+                              transition: vanishPullPx === 0 ? 'transform 0.2s ease' : 'none',
                             }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && !e.shiftKey) {
-                                e.preventDefault();
-                                handleSendChatMessage();
-                                e.currentTarget.style.height = 'auto';
-                              }
-                            }}
-                            placeholder="Send message"
-                            autoComplete="off"
-                            autoCorrect="on"
-                            spellCheck={true}
-                            enterKeyHint="send"
-                            inputMode="text"
-                            data-lpignore="true"
-                            data-1p-ignore="true"
-                            data-form-type="other"
-                            className="w-full bg-transparent text-[16px] leading-[22px] text-[#202124] placeholder:text-[#80868B] focus:outline-none resize-none max-h-[108px] overflow-y-auto"
-                          />
-                        </div>
-
-                        {/* Right: Circular Green Send Button */}
-                        <button
-                          type="button"
-                          onClick={() => handleSendChatMessage()}
-                          aria-label="Send message"
-                          className="w-10 h-10 rounded-full bg-[#1E8E3E] hover:bg-[#188038] active:scale-95 text-white flex items-center justify-center shrink-0 shadow-xs transition-all cursor-pointer"
-                        >
-                          <svg
-                            width="18"
-                            height="18"
-                            viewBox="0 0 24 24"
-                            fill="currentColor"
-                            aria-hidden="true"
-                            className="translate-x-0.5"
                           >
-                            <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
-                          </svg>
-                        </button>
+                            <button
+                              type="button"
+                              onClick={() => toggleVanishMode(!isVanishMode)}
+                              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold transition-colors cursor-pointer ${
+                                pullRatio >= 1
+                                  ? 'bg-indigo-600 text-white'
+                                  : isVanishMode
+                                  ? 'text-indigo-300 hover:bg-slate-800/80'
+                                  : 'text-[#80868B] hover:bg-slate-100'
+                              }`}
+                            >
+                              <ChevronUp
+                                className={`w-3.5 h-3.5 transition-transform ${
+                                  pullRatio > 0.2 ? '-translate-y-0.5' : ''
+                                }`}
+                              />
+                              <span>
+                                {pullRatio >= 1
+                                  ? isVanishMode
+                                    ? 'Release to turn off Vanish Mode'
+                                    : 'Release for Vanish Mode'
+                                  : isVanishMode
+                                  ? 'Swipe up to turn off Vanish Mode'
+                                  : 'Swipe up for Vanish Mode'}
+                              </span>
+                            </button>
+                            {vanishPullPx > 8 && (
+                              <div className="mt-1.5 w-24 h-1 rounded-full bg-slate-200/30 overflow-hidden">
+                                <div
+                                  className="h-full bg-indigo-500 rounded-full transition-all"
+                                  style={{ width: `${Math.round(pullRatio * 100)}%` }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  </motion.div>
-                )}
+
+                      {/* Compact Single-Row Bottom Composer Area (No <form>/<input> to suppress Android Chrome autofill bar) */}
+                      <div
+                        className={`border-t px-2.5 py-2 shrink-0 max-w-2xl w-full mx-auto transition-colors duration-300 ${
+                          isVanishMode
+                            ? 'bg-[#0F172A] border-slate-800'
+                            : 'bg-white border-[#E5E7EB]'
+                        }`}
+                      >
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          accept="image/*,video/*,*/*"
+                          onChange={handleFileShareChange}
+                          className="hidden"
+                        />
+
+                        <div className="flex items-end gap-2">
+                          {/* Left: Attach File / Image / Video */}
+                          <button
+                            type="button"
+                            onClick={() => fileInputRef.current?.click()}
+                            aria-label="Share file, image, or video"
+                            className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                              isVanishMode
+                                ? 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                                : 'text-[#5F6368] hover:bg-slate-100 hover:text-[#202124]'
+                            }`}
+                          >
+                            <Paperclip className="w-5 h-5" strokeWidth={2} />
+                          </button>
+
+                          {/* Middle: Single-row auto-growing message box between Attach and Send */}
+                          <div
+                            className={`flex-1 min-w-0 rounded-[22px] px-3.5 py-2 flex items-center transition-colors ${
+                              isVanishMode
+                                ? 'bg-slate-800/90 focus-within:bg-slate-800 border border-indigo-500/30'
+                                : 'bg-[#F4F6F9] focus-within:bg-[#EEF2F7]'
+                            }`}
+                          >
+                            <textarea
+                              ref={chatTextareaRef}
+                              rows={1}
+                              value={chatInputText}
+                              onChange={(e) => {
+                                setChatInputText(e.target.value);
+                                e.target.style.height = 'auto';
+                                e.target.style.height = `${Math.min(e.target.scrollHeight, 108)}px`;
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && !e.shiftKey) {
+                                  e.preventDefault();
+                                  void handleSendChatMessage();
+                                  e.currentTarget.style.height = 'auto';
+                                }
+                              }}
+                              placeholder={isVanishMode ? 'Temporary message...' : 'Send message'}
+                              autoComplete="off"
+                              autoCorrect="on"
+                              spellCheck={true}
+                              enterKeyHint="send"
+                              inputMode="text"
+                              data-lpignore="true"
+                              data-1p-ignore="true"
+                              data-form-type="other"
+                              className={`w-full bg-transparent text-[16px] leading-[22px] focus:outline-none resize-none max-h-[108px] overflow-y-auto ${
+                                isVanishMode
+                                  ? 'text-white placeholder:text-slate-400'
+                                  : 'text-[#202124] placeholder:text-[#80868B]'
+                              }`}
+                            />
+                          </div>
+
+                          {/* Right: Circular Send Button */}
+                          <button
+                            type="button"
+                            onClick={() => void handleSendChatMessage()}
+                            aria-label="Send message"
+                            className={`w-10 h-10 rounded-full active:scale-95 text-white flex items-center justify-center shrink-0 shadow-xs transition-all cursor-pointer ${
+                              isVanishMode
+                                ? 'bg-indigo-600 hover:bg-indigo-500'
+                                : 'bg-[#1E8E3E] hover:bg-[#188038]'
+                            }`}
+                          >
+                            <svg
+                              width="18"
+                              height="18"
+                              viewBox="0 0 24 24"
+                              fill="currentColor"
+                              aria-hidden="true"
+                              className="translate-x-0.5"
+                            >
+                              <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
+                            </svg>
+                          </button>
+                        </div>
+                      </div>
+                    </motion.div>
+                  );
+                })()}
               </AnimatePresence>
             </motion.div>
           )}

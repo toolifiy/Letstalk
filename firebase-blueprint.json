@@ -426,6 +426,130 @@
         "sdpMLineIndex",
         "createdAt"
       ]
+    },
+    "ChatRoom": {
+      "title": "ChatRoom",
+      "description": "Two-party chat room signaling metadata and Vanish Mode toggle shared strictly between user1Uid and user2Uid (permanent chat history is stored locally on each device).",
+      "type": "object",
+      "properties": {
+        "user1Uid": {
+          "type": "string",
+          "description": "Lexicographically smaller Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "user2Uid": {
+          "type": "string",
+          "description": "Lexicographically larger Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "user1Username": {
+          "type": "string",
+          "description": "Claimed @username of user1.",
+          "minLength": 3,
+          "maxLength": 20,
+          "pattern": "^[a-z0-9_]{3,20}$"
+        },
+        "user2Username": {
+          "type": "string",
+          "description": "Claimed @username of user2.",
+          "minLength": 3,
+          "maxLength": 20,
+          "pattern": "^[a-z0-9_]{3,20}$"
+        },
+        "vanishMode": {
+          "type": "boolean",
+          "description": "Whether temporary auto-deleting Vanish Mode is currently active."
+        },
+        "lastMessageText": {
+          "type": "string",
+          "description": "Optional lightweight signal label (kept empty in relay-and-delete mode so no chat text persists on server).",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "lastMessageTime": {
+          "type": "string",
+          "description": "Formatted timestamp of the most recent relayed chat ping.",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last chat room update."
+        }
+      },
+      "required": [
+        "user1Uid",
+        "user2Uid",
+        "user1Username",
+        "user2Username",
+        "vanishMode",
+        "lastMessageText",
+        "lastMessageTime",
+        "updatedAt"
+      ]
+    },
+    "ChatMessageDoc": {
+      "title": "ChatMessageDoc",
+      "description": "Temporary relay message envelope inside /chats/{roomId}/messages. Normal messages (isVanish=false) are saved locally on the recipient device and immediately deleted from Firestore; Vanish Mode messages (isVanish=true) are never saved locally and auto-delete on exit.",
+      "type": "object",
+      "properties": {
+        "user1Uid": {
+          "type": "string",
+          "description": "UID of user1 in the parent chat room.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "user2Uid": {
+          "type": "string",
+          "description": "UID of user2 in the parent chat room.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderUid": {
+          "type": "string",
+          "description": "UID of the participant who sent this message.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "text": {
+          "type": "string",
+          "description": "Text body of the message.",
+          "minLength": 0,
+          "maxLength": 4000
+        },
+        "timeLabel": {
+          "type": "string",
+          "description": "Human-readable time label for display.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "isVanish": {
+          "type": "boolean",
+          "description": "True if sent in temporary Vanish Mode; false for relay-to-local permanent chat."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the message was sent."
+        }
+      },
+      "required": [
+        "user1Uid",
+        "user2Uid",
+        "senderUid",
+        "text",
+        "timeLabel",
+        "isVanish",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -456,6 +580,14 @@
     "/walkie/{roomId}/candidates/{candidateId}": {
       "schema": { "$ref": "#/entities/WalkieCandidate" },
       "description": "WebRTC ICE candidates subcollection under /walkie/{roomId}."
+    },
+    "/chats/{roomId}": {
+      "schema": { "$ref": "#/entities/ChatRoom" },
+      "description": "Two-party chat room signaling metadata accessible strictly to user1Uid and user2Uid."
+    },
+    "/chats/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessageDoc" },
+      "description": "Temporary chat relay queue under /chats/{roomId}; delivered messages are persisted locally on device and purged from Firestore."
     }
   }
 }

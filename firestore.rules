@@ -318,6 +318,97 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    // Validation Blueprint: ChatRoom (/chats/{roomId})
+    function isValidChatRoom(data, roomIdParam) {
+      return data.keys().hasAll([
+          'user1Uid',
+          'user2Uid',
+          'user1Username',
+          'user2Username',
+          'vanishMode',
+          'lastMessageText',
+          'lastMessageTime',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'user1Uid',
+          'user2Uid',
+          'user1Username',
+          'user2Username',
+          'vanishMode',
+          'lastMessageText',
+          'lastMessageTime',
+          'updatedAt'
+        ])
+        && data.user1Uid is string
+        && data.user1Uid.size() >= 1
+        && data.user1Uid.size() <= 128
+        && data.user1Uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.user2Uid is string
+        && data.user2Uid.size() >= 1
+        && data.user2Uid.size() <= 128
+        && data.user2Uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.user1Uid != data.user2Uid
+        && roomIdParam == data.user1Uid + '_' + data.user2Uid
+        && data.user1Username is string
+        && data.user1Username.size() >= 3
+        && data.user1Username.size() <= 20
+        && data.user1Username.matches('^[a-z0-9_]{3,20}$')
+        && data.user2Username is string
+        && data.user2Username.size() >= 3
+        && data.user2Username.size() <= 20
+        && data.user2Username.matches('^[a-z0-9_]{3,20}$')
+        && data.vanishMode is bool
+        && data.lastMessageText is string
+        && data.lastMessageText.size() <= 500
+        && data.lastMessageTime is string
+        && data.lastMessageTime.size() <= 32
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: ChatMessageDoc (/chats/{roomId}/messages/{messageId})
+    function isValidChatMessage(data) {
+      return data.keys().hasAll([
+          'user1Uid',
+          'user2Uid',
+          'senderUid',
+          'text',
+          'timeLabel',
+          'isVanish',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'user1Uid',
+          'user2Uid',
+          'senderUid',
+          'text',
+          'timeLabel',
+          'isVanish',
+          'createdAt'
+        ])
+        && data.user1Uid is string
+        && data.user1Uid.size() >= 1
+        && data.user1Uid.size() <= 128
+        && data.user1Uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.user2Uid is string
+        && data.user2Uid.size() >= 1
+        && data.user2Uid.size() <= 128
+        && data.user2Uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.senderUid is string
+        && data.senderUid.size() >= 1
+        && data.senderUid.size() <= 128
+        && data.senderUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.senderUid == request.auth.uid
+        && (data.senderUid == data.user1Uid || data.senderUid == data.user2Uid)
+        && data.text is string
+        && data.text.size() <= 4000
+        && data.timeLabel is string
+        && data.timeLabel.size() >= 1
+        && data.timeLabel.size() <= 32
+        && data.isVanish is bool
+        && data.createdAt is timestamp;
+    }
+
     // =====================================================================
     // 1. GLOBAL UNIQUE @USERNAME REGISTRY (/usernames/{username})
     // =====================================================================
@@ -599,6 +690,82 @@ service cloud.firestore {
 
         allow update: if false;
         allow delete: if false;
+      }
+    }
+
+    // =====================================================================
+    // 7. PERSISTENT & VANISH MODE CHATS (/chats/{roomId})
+    // =====================================================================
+    match /chats/{roomId} {
+      allow get: if isSignedIn()
+        && isValidId(roomId)
+        && (
+          resource == null
+          || existing().user1Uid == request.auth.uid
+          || existing().user2Uid == request.auth.uid
+        );
+
+      allow list: if isSignedIn()
+        && (existing().user1Uid == request.auth.uid || existing().user2Uid == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(roomId)
+        && isValidChatRoom(incoming(), roomId)
+        && (incoming().user1Uid == request.auth.uid || incoming().user2Uid == request.auth.uid)
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/usernames/$(incoming().user1Username))
+        && get(/databases/$(database)/documents/usernames/$(incoming().user1Username)).data.uid == incoming().user1Uid
+        && exists(/databases/$(database)/documents/usernames/$(incoming().user2Username))
+        && get(/databases/$(database)/documents/usernames/$(incoming().user2Username)).data.uid == incoming().user2Uid;
+
+      allow update: if isVerifiedUser()
+        && isValidId(roomId)
+        && isValidChatRoom(incoming(), roomId)
+        && (existing().user1Uid == request.auth.uid || existing().user2Uid == request.auth.uid)
+        && incoming().user1Uid == existing().user1Uid
+        && incoming().user2Uid == existing().user2Uid
+        && incoming().user1Username == existing().user1Username
+        && incoming().user2Username == existing().user2Username
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'vanishMode',
+          'lastMessageText',
+          'lastMessageTime',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn()
+          && isValidId(roomId)
+          && isValidId(messageId)
+          && exists(/databases/$(database)/documents/chats/$(roomId))
+          && (
+            get(/databases/$(database)/documents/chats/$(roomId)).data.user1Uid == request.auth.uid
+            || get(/databases/$(database)/documents/chats/$(roomId)).data.user2Uid == request.auth.uid
+          );
+
+        allow list: if isSignedIn()
+          && (existing().user1Uid == request.auth.uid || existing().user2Uid == request.auth.uid);
+
+        allow create: if isVerifiedUser()
+          && isValidId(roomId)
+          && isValidId(messageId)
+          && isValidChatMessage(incoming())
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/chats/$(roomId))
+          && get(/databases/$(database)/documents/chats/$(roomId)).data.user1Uid == incoming().user1Uid
+          && get(/databases/$(database)/documents/chats/$(roomId)).data.user2Uid == incoming().user2Uid;
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(roomId)
+          && isValidId(messageId)
+          && (existing().user1Uid == request.auth.uid || existing().user2Uid == request.auth.uid)
+          && (existing().isVanish == true || existing().senderUid != request.auth.uid)
+          && exists(/databases/$(database)/documents/chats/$(roomId));
       }
     }
   }

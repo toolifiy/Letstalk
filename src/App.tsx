@@ -137,23 +137,49 @@ interface IncomingCallPayload {
   offerSdp: string;
 }
 
-const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [
+function buildRtcConfig(): RTCConfiguration {
+  const iceServers: RTCIceServer[] = [
     {
       urls: [
+        'stun:stun.cloudflare.com:3478',
         'stun:stun.l.google.com:19302',
         'stun:stun1.l.google.com:19302',
         'stun:stun2.l.google.com:19302',
-        'stun:stun3.l.google.com:19302',
-        'stun:stun4.l.google.com:19302',
-        'stun:stun.cloudflare.com:3478',
+        'stun:global.stun.twilio.com:3478',
       ],
     },
-  ],
-  iceCandidatePoolSize: 10,
-};
+  ];
 
-// Tune Opus codec SDP for natural, studio-clear mobile voice (FEC packet-loss recovery + 64kbps + 48kHz + no choppy DTX)
+  // Optional custom TURN relay (e.g., Metered Open Relay / Cloudflare TURN over TCP/TLS 443)
+  const turnUrl = (import.meta.env.VITE_TURN_URL as string | undefined)?.trim();
+  const turnUsername = (import.meta.env.VITE_TURN_USERNAME as string | undefined)?.trim();
+  const turnCredential = (import.meta.env.VITE_TURN_CREDENTIAL as string | undefined)?.trim();
+  if (turnUrl) {
+    const urls = turnUrl
+      .split(',')
+      .map((u) => u.trim())
+      .filter(Boolean);
+    if (urls.length > 0) {
+      iceServers.push({
+        urls,
+        ...(turnUsername ? { username: turnUsername } : {}),
+        ...(turnCredential ? { credential: turnCredential } : {}),
+      });
+    }
+  }
+
+  return {
+    iceServers,
+    bundlePolicy: 'max-bundle',
+    rtcpMuxPolicy: 'require',
+    iceCandidatePoolSize: 10,
+  };
+}
+
+const RTC_CONFIG: RTCConfiguration = buildRtcConfig();
+
+// Tune Opus codec SDP for rock-steady, smooth full-flow voice across any mobile network:
+// Opus primary, 20ms smooth frames, In-Band FEC packet-loss recovery, 32kbps fullband mono voice, no choppy DTX.
 function optimizeOpusSdp(sdp: string): string {
   if (!sdp) return sdp;
   try {
@@ -161,30 +187,55 @@ function optimizeOpusSdp(sdp: string): string {
     const lines = sdp.split(eol);
     let opusPayloadType: string | null = null;
     let rtpmapIndex = -1;
+    let audioSectionStart = -1;
+    let audioSectionEnd = lines.length;
 
     for (let i = 0; i < lines.length; i++) {
-      const match = lines[i].match(/^a=rtpmap:(\d+)\s+opus\/48000\/2/i);
-      if (match) {
-        opusPayloadType = match[1];
-        rtpmapIndex = i;
+      const line = lines[i];
+      if (line.startsWith('m=audio ')) {
+        audioSectionStart = i;
+      } else if (audioSectionStart !== -1 && line.startsWith('m=')) {
+        audioSectionEnd = i;
         break;
+      }
+      if (audioSectionStart !== -1) {
+        const opusMatch = line.match(/^a=rtpmap:(\d+)\s+opus\/48000\/2/i);
+        if (opusMatch) {
+          opusPayloadType = opusMatch[1];
+          rtpmapIndex = i;
+        }
       }
     }
 
-    if (!opusPayloadType) return sdp;
+    if (!opusPayloadType || audioSectionStart === -1) return sdp;
+
+    // Ensure Opus is the primary negotiated audio codec
+    const mAudioParts = lines[audioSectionStart].split(' ');
+    if (mAudioParts.length > 3) {
+      const header = mAudioParts.slice(0, 3);
+      const payloads = mAudioParts.slice(3);
+      if (payloads.includes(opusPayloadType)) {
+        const rest = payloads.filter((pt) => pt !== opusPayloadType);
+        lines[audioSectionStart] = [...header, opusPayloadType, ...rest].join(' ');
+      }
+    }
 
     const desiredParams: Record<string, string> = {
-      minptime: '10',
+      minptime: '20',
       useinbandfec: '1',
-      maxaveragebitrate: '64000',
+      maxaveragebitrate: '32000',
       maxplaybackrate: '48000',
+      'sprop-maxcapturerate': '48000',
+      cbr: '0',
       stereo: '0',
       'sprop-stereo': '0',
       dtx: '0',
     };
 
     const fmtpPrefix = `a=fmtp:${opusPayloadType} `;
-    const fmtpIndex = lines.findIndex((l) => l.startsWith(fmtpPrefix));
+    const fmtpIndex = lines.findIndex(
+      (l, idx) => idx > audioSectionStart && idx < audioSectionEnd && l.startsWith(fmtpPrefix)
+    );
 
     if (fmtpIndex !== -1) {
       const existingRaw = lines[fmtpIndex].slice(fmtpPrefix.length).trim();
@@ -207,11 +258,95 @@ function optimizeOpusSdp(sdp: string): string {
         .map(([k, v]) => `${k}=${v}`)
         .join(';');
       lines.splice(rtpmapIndex + 1, 0, `${fmtpPrefix}${merged}`);
+      audioSectionEnd += 1;
+    }
+
+    // Ensure 20ms packetization (50 packets/sec instead of 100) for cleaner international routing
+    const ptimeIdx = lines.findIndex(
+      (l, idx) => idx > audioSectionStart && idx < audioSectionEnd && l.startsWith('a=ptime:')
+    );
+    if (ptimeIdx !== -1) {
+      lines[ptimeIdx] = 'a=ptime:20';
+    } else {
+      lines.splice(audioSectionStart + 1, 0, 'a=ptime:20');
+      audioSectionEnd += 1;
+    }
+
+    const maxptimeIdx = lines.findIndex(
+      (l, idx) => idx > audioSectionStart && idx < audioSectionEnd && l.startsWith('a=maxptime:')
+    );
+    if (maxptimeIdx !== -1) {
+      lines[maxptimeIdx] = 'a=maxptime:40';
+    } else {
+      lines.splice(audioSectionStart + 2, 0, 'a=maxptime:40');
     }
 
     return lines.join(eol);
   } catch {
     return sdp;
+  }
+}
+
+// Smooth out international jitter spikes (e.g., India <-> Saudi Arabia) using adaptive WebRTC jitter buffer hints
+function configureReceiverJitterBuffer(
+  receiver: RTCRtpReceiver | undefined,
+  targetSeconds = 0.14
+) {
+  if (!receiver || receiver.track?.kind !== 'audio') return;
+  try {
+    const ext = receiver as RTCRtpReceiver & {
+      playoutDelayHint?: number;
+      jitterBufferTarget?: number;
+    };
+    if ('playoutDelayHint' in ext) {
+      ext.playoutDelayHint = targetSeconds;
+    }
+    if ('jitterBufferTarget' in ext) {
+      ext.jitterBufferTarget = Math.round(targetSeconds * 1000);
+    }
+  } catch {
+    // Browser does not expose jitter buffer target hints
+  }
+}
+
+// Prioritize audio over video and cap sender bitrates so video calls never starve voice on international links
+async function applyOptimalSenderParameters(
+  pc: RTCPeerConnection,
+  options?: { audioMaxBitrate?: number; videoMaxBitrate?: number }
+) {
+  const audioMaxBitrate = options?.audioMaxBitrate ?? 32000;
+  const videoMaxBitrate = options?.videoMaxBitrate ?? 450000;
+
+  for (const sender of pc.getSenders()) {
+    if (!sender.track) continue;
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+
+      if (sender.track.kind === 'audio') {
+        params.encodings[0].maxBitrate = audioMaxBitrate;
+        (params.encodings[0] as RTCRtpEncodingParameters & { priority?: string }).priority = 'high';
+        (
+          params.encodings[0] as RTCRtpEncodingParameters & { networkPriority?: string }
+        ).networkPriority = 'high';
+      } else if (sender.track.kind === 'video') {
+        params.encodings[0].maxBitrate = videoMaxBitrate;
+        (params.encodings[0] as RTCRtpEncodingParameters & { priority?: string }).priority =
+          'medium';
+        (
+          params.encodings[0] as RTCRtpEncodingParameters & { networkPriority?: string }
+        ).networkPriority = 'low';
+        (
+          params as RTCRtpSendParameters & { degradationPreference?: string }
+        ).degradationPreference = 'maintain-framerate';
+      }
+
+      await sender.setParameters(params);
+    } catch {
+      // Ignore if browser rejects optional sender parameters
+    }
   }
 }
 
@@ -698,7 +833,7 @@ function LetsTalkAppContent() {
   const [isMuted, setIsMuted] = useState(false);
   const [isSpeakerOn, setIsSpeakerOn] = useState(true);
   const [isLoudBoost, setIsLoudBoost] = useState(false);
-  const [isNoiseCut, setIsNoiseCut] = useState(true);
+  const [isNoiseCut, setIsNoiseCut] = useState(false);
   const [isCameraOff, setIsCameraOff] = useState(false);
   const [cameraFacingMode, setCameraFacingMode] = useState<'user' | 'environment'>('user');
   const [pipCorner, setPipCorner] = useState<'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'>('bottom-right');
@@ -731,6 +866,7 @@ function LetsTalkAppContent() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
+  const remoteVideoStreamRef = useRef<MediaStream | null>(null);
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -738,6 +874,8 @@ function LetsTalkAppContent() {
   const callDocUnsubRef = useRef<(() => void) | null>(null);
   const candidatesUnsubRef = useRef<(() => void) | null>(null);
   const micAnalyserTimerRef = useRef<number | null>(null);
+  const qosStatsTimerRef = useRef<number | null>(null);
+  const iceRestartTimerRef = useRef<number | null>(null);
   const remoteSourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const remoteCompressorNodeRef = useRef<DynamicsCompressorNode | null>(null);
   const remoteGainNodeRef = useRef<GainNode | null>(null);
@@ -1104,6 +1242,13 @@ function LetsTalkAppContent() {
   }, []);
 
   const playTapSound = (freq1 = 770, freq2 = 1336) => {
+    // Never fire Web Audio tones during a live connected call (prevents Android AudioFocus ducking)
+    if (
+      (activeScreen === 'audio-call' || activeScreen === 'video-call') &&
+      callStatus === 'connected'
+    ) {
+      return;
+    }
     try {
       const AudioContextClass =
         window.AudioContext ||
@@ -1424,6 +1569,14 @@ function LetsTalkAppContent() {
       window.clearInterval(micAnalyserTimerRef.current);
       micAnalyserTimerRef.current = null;
     }
+    if (qosStatsTimerRef.current) {
+      window.clearInterval(qosStatsTimerRef.current);
+      qosStatsTimerRef.current = null;
+    }
+    if (iceRestartTimerRef.current) {
+      window.clearTimeout(iceRestartTimerRef.current);
+      iceRestartTimerRef.current = null;
+    }
     if (peerConnectionRef.current) {
       try {
         peerConnectionRef.current.onicecandidate = null;
@@ -1453,6 +1606,16 @@ function LetsTalkAppContent() {
         }
       });
       remoteStreamRef.current = null;
+    }
+    if (remoteVideoStreamRef.current) {
+      remoteVideoStreamRef.current.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // Ignore stop errors
+        }
+      });
+      remoteVideoStreamRef.current = null;
     }
     if (localVideoRef.current) {
       localVideoRef.current.srcObject = null;
@@ -1497,19 +1660,25 @@ function LetsTalkAppContent() {
     pendingRemoteCandidatesRef.current = [];
   };
 
-  // Attach local & remote MediaStreams to video/audio DOM elements (native hardware AEC playback by default)
+  // Attach local & remote MediaStreams to video/audio DOM elements (isolated audio-only & video-only sinks)
   useEffect(() => {
     if (localVideoRef.current && localStreamRef.current) {
-      localVideoRef.current.srcObject = localStreamRef.current;
+      if (localVideoRef.current.srcObject !== localStreamRef.current) {
+        localVideoRef.current.srcObject = localStreamRef.current;
+      }
       localVideoRef.current.play().catch(() => {});
     }
-    if (remoteVideoRef.current && remoteStreamRef.current) {
-      remoteVideoRef.current.srcObject = remoteStreamRef.current;
+    if (remoteVideoRef.current && remoteVideoStreamRef.current) {
+      if (remoteVideoRef.current.srcObject !== remoteVideoStreamRef.current) {
+        remoteVideoRef.current.srcObject = remoteVideoStreamRef.current;
+      }
       remoteVideoRef.current.muted = true;
       remoteVideoRef.current.play().catch(() => {});
     }
     if (remoteAudioRef.current && remoteStreamRef.current) {
-      remoteAudioRef.current.srcObject = remoteStreamRef.current;
+      if (remoteAudioRef.current.srcObject !== remoteStreamRef.current) {
+        remoteAudioRef.current.srcObject = remoteStreamRef.current;
+      }
       remoteAudioRef.current.volume = 1.0;
       const boostChainActive =
         isLoudBoost &&
@@ -1520,7 +1689,22 @@ function LetsTalkAppContent() {
     }
   }, [activeScreen, hasLocalVideoStream, hasRemoteVideoStream, isSpeakerOn, isLoudBoost, callStatus]);
 
-  // Optional 2x Loud Boost with DynamicsCompressorNode limiter (OFF by default to keep native hardware AEC crystal clear)
+  // Suspend shared Web AudioContext while a live call is connected (unless 2x Loud is ON)
+  // so Android AudioFocus NEVER ducks or pumps the native WebRTC voice channel.
+  useEffect(() => {
+    if (
+      (activeScreen === 'audio-call' || activeScreen === 'video-call') &&
+      callStatus === 'connected' &&
+      !isLoudBoost &&
+      audioCtxRef.current &&
+      audioCtxRef.current.state === 'running'
+    ) {
+      audioCtxRef.current.suspend().catch(() => {});
+    }
+  }, [activeScreen, callStatus, isLoudBoost]);
+
+  // Optional Loud Boost with brickwall post-gain limiter (source -> gain -> limiter -> destination)
+  // Prevents digital clipping / crackling ("fati hui aawaj") while OFF by default for pure hardware AEC.
   useEffect(() => {
     const remoteMedia = remoteStreamRef.current;
 
@@ -1557,27 +1741,28 @@ function LetsTalkAppContent() {
         }
 
         const source = ctx.createMediaStreamSource(remoteMedia);
-        const compressor = ctx.createDynamicsCompressor();
-        compressor.threshold.value = -18;
-        compressor.knee.value = 18;
-        compressor.ratio.value = 6;
-        compressor.attack.value = 0.005;
-        compressor.release.value = 0.15;
-
         const gainNode = ctx.createGain();
-        gainNode.gain.value = isSpeakerOn ? 1.65 : 0;
+        gainNode.gain.value = isSpeakerOn ? 1.45 : 0;
 
-        source.connect(compressor);
-        compressor.connect(gainNode);
-        gainNode.connect(ctx.destination);
+        // Post-gain brickwall safety limiter keeps peaks below -1 dBFS so audio NEVER clips or tears
+        const limiter = ctx.createDynamicsCompressor();
+        limiter.threshold.value = -3;
+        limiter.knee.value = 6;
+        limiter.ratio.value = 12;
+        limiter.attack.value = 0.002;
+        limiter.release.value = 0.12;
+
+        source.connect(gainNode);
+        gainNode.connect(limiter);
+        limiter.connect(ctx.destination);
 
         remoteSourceNodeRef.current = source;
-        remoteCompressorNodeRef.current = compressor;
+        remoteCompressorNodeRef.current = limiter;
         remoteGainNodeRef.current = gainNode;
         boostedStreamRef.current = remoteMedia;
       }
 
-      const targetGain = isSpeakerOn ? 1.65 : 0;
+      const targetGain = isSpeakerOn ? 1.45 : 0;
       ctx
         .resume()
         .then(() => {
@@ -1600,7 +1785,7 @@ function LetsTalkAppContent() {
     }
   }, [isLoudBoost, isSpeakerOn, callStatus, activeScreen]);
 
-  // Apply Noise Cut toggle dynamically to the active microphone track
+  // Apply Noise Cut toggle dynamically to the active microphone track (keep autoGainControl OFF to prevent volume pumping)
   useEffect(() => {
     const audioTrack = localStreamRef.current?.getAudioTracks()[0];
     if (!audioTrack || typeof audioTrack.applyConstraints !== 'function') return;
@@ -1608,7 +1793,7 @@ function LetsTalkAppContent() {
       .applyConstraints({
         echoCancellation: true,
         noiseSuppression: isNoiseCut,
-        autoGainControl: true,
+        autoGainControl: false,
       })
       .catch(() => {});
   }, [isNoiseCut]);
@@ -1755,18 +1940,34 @@ function LetsTalkAppContent() {
         audio: {
           echoCancellation: true,
           noiseSuppression: isNoiseCut,
-          autoGainControl: true,
-          channelCount: { ideal: 1 },
-          sampleRate: { ideal: 48000 },
+          autoGainControl: false,
+          channelCount: 1,
         },
         video:
           mode === 'video'
             ? {
                 facingMode: facing,
-                width: { ideal: 1280 },
-                height: { ideal: 720 },
+                width: { ideal: 640, max: 960 },
+                height: { ideal: 480, max: 540 },
+                frameRate: { ideal: 24, max: 24 },
               }
             : false,
+      });
+
+      // Hint WebRTC encoders for optimal voice clarity & smooth low-bandwidth video
+      stream.getAudioTracks().forEach((track) => {
+        try {
+          track.contentHint = 'speech';
+        } catch {
+          // Ignore unsupported contentHint
+        }
+      });
+      stream.getVideoTracks().forEach((track) => {
+        try {
+          track.contentHint = 'motion';
+        } catch {
+          // Ignore unsupported contentHint
+        }
       });
 
       localStreamRef.current = stream;
@@ -1776,38 +1977,8 @@ function LetsTalkAppContent() {
       setIsCameraOff(false);
       setMediaNotice(null);
 
-      // Attach live microphone level analyser for the Audio Call waveform
-      try {
-        const AudioContextClass =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (AudioContextClass && stream.getAudioTracks().length > 0) {
-          if (!audioCtxRef.current) {
-            audioCtxRef.current = new AudioContextClass();
-          }
-          const ctx = audioCtxRef.current;
-          const source = ctx.createMediaStreamSource(stream);
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 32;
-          source.connect(analyser);
-          const dataArray = new Uint8Array(analyser.frequencyBinCount);
-
-          if (micAnalyserTimerRef.current) {
-            window.clearInterval(micAnalyserTimerRef.current);
-          }
-          micAnalyserTimerRef.current = window.setInterval(() => {
-            analyser.getByteFrequencyData(dataArray);
-            const bars = Array.from({ length: 12 }, (_, idx) => {
-              const val = dataArray[idx % dataArray.length] || 0;
-              return Math.max(22, Math.min(100, Math.round((val / 255) * 100) + 20));
-            });
-            setMicWaveBars(bars);
-          }, 120);
-        }
-      } catch {
-        // Ignore audio analyser errors
-      }
-
+      // Keep the live microphone stream 100% pure native hardware WebRTC (no AudioContext tapping)
+      // so Android Chrome stays in clean VOICE_COMMUNICATION mode with zero resampling crackle or CPU jank.
       return stream;
     } catch {
       // If video fails (e.g., no camera attached), fallback gracefully to audio-only
@@ -1879,8 +2050,10 @@ function LetsTalkAppContent() {
     const pc = new RTCPeerConnection(RTC_CONFIG);
     peerConnectionRef.current = pc;
 
-    const remoteMedia = new MediaStream();
-    remoteStreamRef.current = remoteMedia;
+    const remoteAudioMedia = new MediaStream();
+    const remoteVideoMedia = new MediaStream();
+    remoteStreamRef.current = remoteAudioMedia;
+    remoteVideoStreamRef.current = remoteVideoMedia;
 
     if (localStream && localStream.getTracks().length > 0) {
       localStream.getTracks().forEach((track) => {
@@ -1893,6 +2066,7 @@ function LetsTalkAppContent() {
           // Ignore transceiver error
         }
       }
+      void applyOptimalSenderParameters(pc);
     } else {
       // Ensure valid SDP m-lines even if browser mic/camera permission was denied
       try {
@@ -1905,10 +2079,118 @@ function LetsTalkAppContent() {
       }
     }
 
+    // Real-time adaptive QoS controller with hysteresis: monitors live packet loss, jitter & RTT every 3s
+    // and smoothly adapts sender bitrates WITHOUT oscillating jitter-buffer delay (keeps voice in one steady flow).
+    let prevPacketsLost = 0;
+    let prevPacketsReceived = 0;
+    let lastAdaptiveTier: 'excellent' | 'medium' | 'weak' | null = null;
+    let pendingTier: 'excellent' | 'medium' | 'weak' | null = null;
+    let pendingTierStreak = 0;
+
+    if (qosStatsTimerRef.current) {
+      window.clearInterval(qosStatsTimerRef.current);
+    }
+    qosStatsTimerRef.current = window.setInterval(async () => {
+      if (peerConnectionRef.current !== pc || pc.connectionState === 'closed') return;
+      if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') return;
+      try {
+        const stats = await pc.getStats();
+        let packetsLost = 0;
+        let packetsReceived = 0;
+        let jitter = 0;
+        let rtt = 0;
+
+        stats.forEach((report) => {
+          if (report.type === 'inbound-rtp' && report.kind === 'audio') {
+            packetsLost = typeof report.packetsLost === 'number' ? report.packetsLost : 0;
+            packetsReceived =
+              typeof report.packetsReceived === 'number' ? report.packetsReceived : 0;
+            jitter = typeof report.jitter === 'number' ? report.jitter : 0;
+          } else if (
+            report.type === 'candidate-pair' &&
+            (report.state === 'succeeded' || report.nominated)
+          ) {
+            if (typeof report.currentRoundTripTime === 'number') {
+              rtt = report.currentRoundTripTime;
+            }
+          }
+        });
+
+        const deltaLost = Math.max(0, packetsLost - prevPacketsLost);
+        const deltaRecv = Math.max(0, packetsReceived - prevPacketsReceived);
+        prevPacketsLost = packetsLost;
+        prevPacketsReceived = packetsReceived;
+
+        const totalDelta = deltaLost + deltaRecv;
+        const lossRate = totalDelta > 15 ? deltaLost / totalDelta : 0;
+
+        const nextTier: 'excellent' | 'medium' | 'weak' =
+          lossRate > 0.06 || jitter > 0.09 || rtt > 0.5
+            ? 'weak'
+            : lossRate > 0.02 || jitter > 0.04 || rtt > 0.25
+            ? 'medium'
+            : 'excellent';
+
+        if (nextTier === lastAdaptiveTier) {
+          pendingTier = null;
+          pendingTierStreak = 0;
+          return;
+        }
+
+        if (pendingTier === nextTier) {
+          pendingTierStreak += 1;
+        } else {
+          pendingTier = nextTier;
+          pendingTierStreak = 1;
+        }
+
+        if (pendingTierStreak >= 2 || lastAdaptiveTier === null) {
+          lastAdaptiveTier = nextTier;
+          pendingTier = null;
+          pendingTierStreak = 0;
+          setNetworkQuality(nextTier);
+
+          const audioMaxBitrate =
+            nextTier === 'weak' ? 20000 : nextTier === 'medium' ? 28000 : 32000;
+          const videoMaxBitrate =
+            nextTier === 'weak' ? 140000 : nextTier === 'medium' ? 260000 : 450000;
+
+          void applyOptimalSenderParameters(pc, { audioMaxBitrate, videoMaxBitrate });
+        }
+      } catch {
+        // Ignore transient getStats error
+      }
+    }, 3000);
+
     pc.oniceconnectionstatechange = () => {
+      if (peerConnectionRef.current !== pc) return;
       const state = pc.iceConnectionState;
       if (state === 'connected' || state === 'completed') {
+        if (iceRestartTimerRef.current) {
+          window.clearTimeout(iceRestartTimerRef.current);
+          iceRestartTimerRef.current = null;
+        }
         setMediaNotice(null);
+        void applyOptimalSenderParameters(pc);
+      } else if (state === 'disconnected') {
+        setMediaNotice('Weak network detected — stabilizing audio connection...');
+        if (!iceRestartTimerRef.current) {
+          iceRestartTimerRef.current = window.setTimeout(() => {
+            iceRestartTimerRef.current = null;
+            if (
+              peerConnectionRef.current === pc &&
+              (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')
+            ) {
+              try {
+                if (typeof pc.restartIce === 'function') {
+                  pc.restartIce();
+                }
+              } catch {
+                // Ignore restartIce error
+              }
+            }
+          }, 3500);
+        }
       } else if (state === 'failed') {
         setMediaNotice(
           'Direct P2P connection blocked by mobile carrier NAT/firewall. Try switching Wi-Fi or reconnecting.'
@@ -1917,30 +2199,31 @@ function LetsTalkAppContent() {
     };
 
     pc.ontrack = (event) => {
-      if (event.streams && event.streams[0]) {
-        event.streams[0].getTracks().forEach((track) => {
-          if (!remoteMedia.getTracks().some((t) => t.id === track.id)) {
-            remoteMedia.addTrack(track);
-          }
-        });
-      } else if (event.track) {
-        if (!remoteMedia.getTracks().some((t) => t.id === event.track.id)) {
-          remoteMedia.addTrack(event.track);
+      if (event.track.kind === 'audio') {
+        configureReceiverJitterBuffer(event.receiver, 0.1);
+        if (!remoteAudioMedia.getTracks().some((t) => t.id === event.track.id)) {
+          remoteAudioMedia.addTrack(event.track);
         }
-      }
-      if (remoteMedia.getVideoTracks().length > 0) {
+        if (remoteAudioRef.current) {
+          if (remoteAudioRef.current.srcObject !== remoteAudioMedia) {
+            remoteAudioRef.current.srcObject = remoteAudioMedia;
+          }
+          remoteAudioRef.current.volume = 1.0;
+          remoteAudioRef.current.muted = !isSpeakerOn;
+          remoteAudioRef.current.play().catch(() => {});
+        }
+      } else if (event.track.kind === 'video') {
+        if (!remoteVideoMedia.getTracks().some((t) => t.id === event.track.id)) {
+          remoteVideoMedia.addTrack(event.track);
+        }
         setHasRemoteVideoStream(true);
-      }
-      if (remoteVideoRef.current) {
-        remoteVideoRef.current.srcObject = remoteMedia;
-        remoteVideoRef.current.muted = true;
-        remoteVideoRef.current.play().catch(() => {});
-      }
-      if (remoteAudioRef.current) {
-        remoteAudioRef.current.srcObject = remoteMedia;
-        remoteAudioRef.current.volume = 1.0;
-        remoteAudioRef.current.muted = !isSpeakerOn;
-        remoteAudioRef.current.play().catch(() => {});
+        if (remoteVideoRef.current) {
+          if (remoteVideoRef.current.srcObject !== remoteVideoMedia) {
+            remoteVideoRef.current.srcObject = remoteVideoMedia;
+          }
+          remoteVideoRef.current.muted = true;
+          remoteVideoRef.current.play().catch(() => {});
+        }
       }
     };
 
@@ -1969,9 +2252,6 @@ function LetsTalkAppContent() {
   const initiateWebRTCCall = async (target: ContactItem, mode: 'audio' | 'video') => {
     cleanupCallResources();
     playTapSound(697, 1336);
-    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
-      audioCtxRef.current.resume().catch(() => {});
-    }
     setSelectedContact(target);
     recordCallHistoryEntry(target, mode);
     setCallStatus('ringing');
@@ -2143,9 +2423,8 @@ function LetsTalkAppContent() {
 
   // Answer an incoming call (real Firestore WebRTC SDP Answer + ICE Candidate exchange)
   const answerIncomingCall = async () => {
-    playTapSound(770, 1477);
-    if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
-      audioCtxRef.current.resume().catch(() => {});
+    if (audioCtxRef.current && audioCtxRef.current.state === 'running') {
+      audioCtxRef.current.suspend().catch(() => {});
     }
     if (!incomingCallPayload || !firebaseUser) {
       setActiveScreen('main');
@@ -2428,11 +2707,21 @@ function LetsTalkAppContent() {
 
     try {
       const newStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: nextFacing, width: { ideal: 1280 }, height: { ideal: 720 } },
+        video: {
+          facingMode: nextFacing,
+          width: { ideal: 640, max: 960 },
+          height: { ideal: 480, max: 540 },
+          frameRate: { ideal: 24, max: 24 },
+        },
         audio: false,
       });
       const newVideoTrack = newStream.getVideoTracks()[0];
       if (newVideoTrack && localStreamRef.current) {
+        try {
+          newVideoTrack.contentHint = 'motion';
+        } catch {
+          // Ignore unsupported contentHint
+        }
         const oldVideoTracks = localStreamRef.current.getVideoTracks();
         oldVideoTracks.forEach((t) => {
           localStreamRef.current?.removeTrack(t);
@@ -2448,6 +2737,7 @@ function LetsTalkAppContent() {
             .find((s) => s.track?.kind === 'video');
           if (videoSender) {
             await videoSender.replaceTrack(newVideoTrack);
+            void applyOptimalSenderParameters(peerConnectionRef.current);
           }
         }
       }
@@ -3384,9 +3674,15 @@ function LetsTalkAppContent() {
 
     if (walkieLocalStreamRef.current) {
       walkieLocalStreamRef.current.getAudioTracks().forEach((track) => {
+        try {
+          track.contentHint = 'speech';
+        } catch {
+          // Ignore unsupported contentHint
+        }
         track.enabled = walkieSelfHoldingRef.current;
         pc.addTrack(track, walkieLocalStreamRef.current!);
       });
+      void applyOptimalSenderParameters(pc, { audioMaxBitrate: 28000 });
     }
 
     const bindDataChannel = (dc: RTCDataChannel) => {
@@ -3416,6 +3712,8 @@ function LetsTalkAppContent() {
     walkieRemoteStreamRef.current = remoteMedia;
 
     pc.ontrack = (event) => {
+      configureReceiverJitterBuffer(event.receiver, 0.14);
+
       const incomingStream = event.streams && event.streams[0];
       if (incomingStream) {
         incomingStream.getAudioTracks().forEach((track) => {
@@ -3430,7 +3728,9 @@ function LetsTalkAppContent() {
       }
 
       if (walkieAudioRef.current) {
-        walkieAudioRef.current.srcObject = remoteMedia;
+        if (walkieAudioRef.current.srcObject !== remoteMedia) {
+          walkieAudioRef.current.srcObject = remoteMedia;
+        }
         walkieAudioRef.current.volume = 1.0;
         walkieAudioRef.current.muted = !walkieSpeakerOnRef.current;
         walkieAudioRef.current.play().catch(() => {});
@@ -3557,10 +3857,9 @@ function LetsTalkAppContent() {
         micStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-            channelCount: { ideal: 1 },
-            sampleRate: { ideal: 48000 },
+            noiseSuppression: false,
+            autoGainControl: false,
+            channelCount: 1,
           },
           video: false,
         });
@@ -3915,6 +4214,9 @@ function LetsTalkAppContent() {
 
   return (
     <div className="min-h-screen bg-white text-[#111827] flex flex-col overflow-x-hidden">
+      {/* Persistent Non-Hidden WebRTC Remote Call Audio Element (never throttled or unmounted mid-call) */}
+      <audio ref={remoteAudioRef} autoPlay playsInline className="sr-only" />
+
       {/* Main Header: Visible across Home, Contacts, Chat, and Profile */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-blue-100">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 pt-3.5 pb-3 flex items-center justify-between gap-3">
@@ -4670,7 +4972,7 @@ function LetsTalkAppContent() {
                 transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
                 className="max-w-xl mx-auto flex flex-col justify-between min-h-[72vh] py-1 select-none"
               >
-                <audio ref={walkieAudioRef} autoPlay playsInline className="hidden" />
+                <audio ref={walkieAudioRef} autoPlay playsInline className="sr-only" />
 
                 {/* Top Partner Bar */}
                 <div className="flex items-center justify-between gap-3">
@@ -6353,9 +6655,6 @@ function LetsTalkAppContent() {
               transition={{ duration: 0.2 }}
               className="max-w-lg mx-auto bg-white rounded-[28px] p-6 sm:p-8 border border-blue-100 flex flex-col justify-between gap-7"
             >
-              {/* Hidden Audio Element for WebRTC Remote Stream */}
-              <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
-
               <div className="flex items-center justify-between pb-3 border-b border-blue-50 text-xs font-bold">
                 <span
                   className={`flex items-center gap-1.5 ${
@@ -6409,18 +6708,23 @@ function LetsTalkAppContent() {
                   </div>
                 )}
 
-                {/* Real-time Microphone Audio Level Bars */}
+                {/* Lightweight GPU-animated Voice Activity Bars (zero AudioContext mic interference) */}
                 <div className="mt-6 flex items-end justify-center gap-1.5 h-10">
                   {micWaveBars.map((h, i) => (
                     <div
                       key={i}
-                      className={`w-1.5 rounded-full transition-all duration-100 ${
-                        isMuted ? 'bg-slate-300' : 'bg-[#0066FF]'
+                      className={`w-1.5 rounded-full transition-all duration-300 ${
+                        isMuted
+                          ? 'bg-slate-300'
+                          : callStatus === 'connected'
+                          ? 'bg-[#0066FF] animate-pulse'
+                          : 'bg-blue-300'
                       }`}
                       style={{
                         height: isMuted
                           ? '8px'
-                          : `${Math.max(20, Math.min(100, h * (isLoudBoost ? 1 : 0.75)))}%`,
+                          : `${Math.max(24, Math.min(100, h * (isLoudBoost ? 1 : 0.78)))}%`,
+                        animationDelay: `${i * 90}ms`,
                       }}
                     />
                   ))}
@@ -6512,8 +6816,6 @@ function LetsTalkAppContent() {
               transition={{ duration: 0.18 }}
               className="fixed inset-0 z-[60] h-[100dvh] w-screen overflow-hidden overscroll-none touch-none select-none bg-slate-950"
             >
-              <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
-
               {/* Full-Screen Remote Video / Dark Atmospheric Calling Stage */}
               <div className="relative w-full h-full overflow-hidden">
                 {hasRemoteVideoStream ? (

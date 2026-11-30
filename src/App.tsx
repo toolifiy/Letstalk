@@ -668,7 +668,7 @@ const APP_NOTIFICATIONS_STORAGE_KEY = 'letstalk_app_notifications_v1';
 const PINNED_CONTACTS_STORAGE_KEY = 'letstalk_pinned_contacts_v1';
 const BLOCKED_CONTACTS_STORAGE_KEY = 'letstalk_blocked_contacts_v1';
 const CHAT_THREADS_STORAGE_KEY = 'letstalk_chat_threads_v1';
-const UNREAD_CHATS_STORAGE_KEY = 'letstalk_unread_chats_v1';
+const UNREAD_CHATS_STORAGE_KEY = 'letstalk_unread_chats_v2';
 
 interface CachedAuthProfile {
   uid: string;
@@ -1316,6 +1316,9 @@ function LetsTalkAppContent() {
   const [isRingtonePickerOpen, setIsRingtonePickerOpen] = useState(false);
   const [previewingRingtoneId, setPreviewingRingtoneId] = useState<RingtoneId | null>(null);
   const incomingRingtoneAudioRef = useRef<HTMLAudioElement | null>(null);
+  const activeRingtoneAudiosRef = useRef<Set<HTMLAudioElement>>(new Set());
+  const ringtoneSessionIdRef = useRef<number>(0);
+  const dialToneTimerRef = useRef<number | null>(null);
   const ringtonePreviewAudioRef = useRef<HTMLAudioElement | null>(null);
 
   // Slide-up Bottom @username Quick Call Sheet state
@@ -1344,6 +1347,8 @@ function LetsTalkAppContent() {
 
   // Real WebRTC & Live Call state
   const [callStatus, setCallStatus] = useState<'idle' | 'ringing' | 'connected' | 'failed'>('idle');
+  const callStatusRef = useRef<'idle' | 'ringing' | 'connected' | 'failed'>(callStatus);
+  callStatusRef.current = callStatus;
   const [callSeconds, setCallSeconds] = useState(0);
   const [activeCallId, setActiveCallId] = useState<string | null>(null);
   const [incomingCallPayload, setIncomingCallPayload] = useState<IncomingCallPayload | null>(null);
@@ -1861,10 +1866,11 @@ function LetsTalkAppContent() {
   }, []);
 
   const playTapSound = (freq1 = 770, freq2 = 1336) => {
-    // Never fire Web Audio tones during a live connected call (prevents Android AudioFocus ducking)
+    // Never fire Web Audio tones during a live connected call or while incoming ringtone is active
     if (
-      (activeScreen === 'audio-call' || activeScreen === 'video-call') &&
-      callStatus === 'connected'
+      activeScreenRef.current === 'incoming' ||
+      ((activeScreenRef.current === 'audio-call' || activeScreenRef.current === 'video-call') &&
+        callStatusRef.current === 'connected')
     ) {
       return;
     }
@@ -2237,6 +2243,7 @@ function LetsTalkAppContent() {
       adaptiveMonitorCleanupRef.current();
       adaptiveMonitorCleanupRef.current = null;
     }
+    stopAllCallTones();
     if (iceRestartTimerRef.current) {
       window.clearTimeout(iceRestartTimerRef.current);
       iceRestartTimerRef.current = null;
@@ -2571,6 +2578,86 @@ function LetsTalkAppContent() {
     toggleRingtonePreview(id);
   };
 
+  const killAudioElementHard = (audio: HTMLAudioElement | null) => {
+    if (!audio) return;
+    try {
+      audio.onerror = null;
+      audio.onended = null;
+      audio.oncanplay = null;
+      audio.loop = false;
+      audio.muted = true;
+      audio.volume = 0;
+      audio.pause();
+      audio.currentTime = 0;
+      audio.removeAttribute('src');
+      audio.load();
+    } catch {
+      // Ignore audio cleanup errors
+    }
+  };
+
+  const stopIncomingRingtone = () => {
+    ringtoneSessionIdRef.current += 1;
+    killAudioElementHard(incomingRingtoneAudioRef.current);
+    incomingRingtoneAudioRef.current = null;
+    activeRingtoneAudiosRef.current.forEach((el) => {
+      killAudioElementHard(el);
+    });
+    activeRingtoneAudiosRef.current.clear();
+  };
+
+  const stopOutgoingDialTone = () => {
+    if (dialToneTimerRef.current !== null) {
+      window.clearInterval(dialToneTimerRef.current);
+      dialToneTimerRef.current = null;
+    }
+  };
+
+  const stopAllCallTones = () => {
+    stopIncomingRingtone();
+    stopOutgoingDialTone();
+    stopRingtonePreview();
+  };
+
+  const playSoftOutgoingRingback = () => {
+    if (
+      (activeScreenRef.current !== 'audio-call' && activeScreenRef.current !== 'video-call') ||
+      callStatusRef.current !== 'ringing'
+    ) {
+      stopOutgoingDialTone();
+      return;
+    }
+    try {
+      const AudioContextClass =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioContextClass) return;
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioContextClass();
+      }
+      const ctx = audioCtxRef.current;
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      const now = ctx.currentTime;
+      const duration = 0.42;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(425, now);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.05, now + 0.03);
+      gain.gain.setValueAtTime(0.05, now + duration - 0.05);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + duration);
+    } catch {
+      // Ignore audio errors
+    }
+  };
+
   // Stop any ringtone preview automatically when leaving Settings
   useEffect(() => {
     if (activeScreen !== 'settings') {
@@ -2579,66 +2666,79 @@ function LetsTalkAppContent() {
     }
   }, [activeScreen]);
 
-  // Repeating ringtone for Incoming Call screen & Outgoing Dialing tone while Ringing
+  // Incoming Call MP3 Ringtone ONLY (never plays old tuck-tuck beep & hard-stops on answer/decline/end)
   useEffect(() => {
-    if (activeScreen === 'incoming') {
-      stopRingtonePreview();
-      const chosen =
-        RINGTONE_OPTIONS.find((r) => r.id === selectedRingtoneId) || RINGTONE_OPTIONS[0];
-      let fallbackTimer: number | null = null;
-      let cancelled = false;
-
-      const startFallbackBeep = () => {
-        if (cancelled || fallbackTimer !== null) return;
-        playTapSound(770, 1477);
-        fallbackTimer = window.setInterval(() => {
-          playTapSound(770, 1477);
-        }, 1600);
-      };
-
-      const audio = new Audio(chosen.src);
-      audio.loop = true;
-      audio.volume = 1;
-      audio.preload = 'auto';
-      incomingRingtoneAudioRef.current = audio;
-
-      audio.onerror = () => {
-        startFallbackBeep();
-      };
-
-      audio.play().catch(() => {
-        startFallbackBeep();
-      });
-
-      return () => {
-        cancelled = true;
-        if (fallbackTimer !== null) {
-          window.clearInterval(fallbackTimer);
-          fallbackTimer = null;
-        }
-        try {
-          audio.pause();
-          audio.currentTime = 0;
-          audio.src = '';
-        } catch {
-          // Ignore audio cleanup errors
-        }
-        if (incomingRingtoneAudioRef.current === audio) {
-          incomingRingtoneAudioRef.current = null;
-        }
-      };
+    if (activeScreen !== 'incoming') {
+      stopIncomingRingtone();
+      return;
     }
+
+    stopAllCallTones();
+    const sessionId = ++ringtoneSessionIdRef.current;
+    const chosen =
+      RINGTONE_OPTIONS.find((r) => r.id === selectedRingtoneId) || RINGTONE_OPTIONS[0];
+
+    const audio = new Audio(chosen.src);
+    audio.loop = true;
+    audio.volume = 1;
+    audio.muted = false;
+    audio.preload = 'auto';
+    incomingRingtoneAudioRef.current = audio;
+    activeRingtoneAudiosRef.current.add(audio);
+
+    const startAudioIfStillIncoming = () => {
+      if (sessionId !== ringtoneSessionIdRef.current || activeScreenRef.current !== 'incoming') {
+        killAudioElementHard(audio);
+        activeRingtoneAudiosRef.current.delete(audio);
+        return;
+      }
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise
+          .then(() => {
+            if (
+              sessionId !== ringtoneSessionIdRef.current ||
+              activeScreenRef.current !== 'incoming'
+            ) {
+              killAudioElementHard(audio);
+              activeRingtoneAudiosRef.current.delete(audio);
+            }
+          })
+          .catch(() => {
+            // Do NOT play legacy tuck-tuck fallback beep if browser blocks autoplay
+          });
+      }
+    };
+
+    startAudioIfStillIncoming();
+
+    return () => {
+      if (ringtoneSessionIdRef.current === sessionId) {
+        ringtoneSessionIdRef.current += 1;
+      }
+      killAudioElementHard(audio);
+      activeRingtoneAudiosRef.current.delete(audio);
+      if (incomingRingtoneAudioRef.current === audio) {
+        incomingRingtoneAudioRef.current = null;
+      }
+    };
+  }, [activeScreen, selectedRingtoneId]);
+
+  // Soft Outgoing Ringback Tone strictly while caller is waiting for pickup (stops immediately on connect)
+  useEffect(() => {
+    stopOutgoingDialTone();
     if (
       (activeScreen === 'audio-call' || activeScreen === 'video-call') &&
       callStatus === 'ringing' &&
       activeCallId
     ) {
-      const dialTimer = window.setInterval(() => {
-        playTapSound(440, 480);
-      }, 2400);
-      return () => window.clearInterval(dialTimer);
+      dialToneTimerRef.current = window.setInterval(() => {
+        playSoftOutgoingRingback();
+      }, 2600);
+      return () => stopOutgoingDialTone();
     }
-  }, [activeScreen, callStatus, activeCallId, selectedRingtoneId]);
+    return () => stopOutgoingDialTone();
+  }, [activeScreen, callStatus, activeCallId]);
 
   // Listen for real-time incoming WebRTC calls addressed to firebaseUser.uid
   useEffect(() => {
@@ -2897,6 +2997,10 @@ function LetsTalkAppContent() {
       if (peerConnectionRef.current !== pc) return;
       const state = pc.iceConnectionState;
       if (state === 'connected' || state === 'completed') {
+        stopAllCallTones();
+        if (callStatusRef.current === 'ringing') {
+          setCallStatus('connected');
+        }
         if (iceRestartTimerRef.current) {
           window.clearTimeout(iceRestartTimerRef.current);
           iceRestartTimerRef.current = null;
@@ -2931,6 +3035,10 @@ function LetsTalkAppContent() {
     };
 
     pc.ontrack = (event) => {
+      stopAllCallTones();
+      if (callStatusRef.current === 'ringing') {
+        setCallStatus('connected');
+      }
       if (event.track.kind === 'audio') {
         configureReceiverJitterBuffer(event.receiver);
         if (!remoteAudioMedia.getTracks().some((t) => t.id === event.track.id)) {
@@ -3095,20 +3203,21 @@ function LetsTalkAppContent() {
         async (snap) => {
           if (!snap.exists()) return;
           const data = snap.data();
-          if (
-            data.status === 'connected' &&
-            data.answerSdp &&
-            pc.signalingState !== 'stable'
-          ) {
-            try {
-              await pc.setRemoteDescription(
-                new RTCSessionDescription({ type: 'answer', sdp: data.answerSdp })
-              );
-              await flushPendingRemoteCandidates(pc);
+          if (data.status === 'connected') {
+            stopAllCallTones();
+            if (data.answerSdp && pc.signalingState !== 'stable') {
+              try {
+                await pc.setRemoteDescription(
+                  new RTCSessionDescription({ type: 'answer', sdp: data.answerSdp })
+                );
+                await flushPendingRemoteCandidates(pc);
+              } catch {
+                // Ignore duplicate remote description
+              }
+            }
+            if (callStatusRef.current !== 'connected') {
               setCallSeconds(0);
               setCallStatus('connected');
-            } catch {
-              // Ignore duplicate remote description
             }
           } else if (data.status === 'ended' || data.status === 'declined') {
             cleanupCallResources();
@@ -3155,6 +3264,7 @@ function LetsTalkAppContent() {
 
   // Answer an incoming call (real Firestore WebRTC SDP Answer + ICE Candidate exchange)
   const answerIncomingCall = async () => {
+    stopAllCallTones();
     if (audioCtxRef.current && audioCtxRef.current.state === 'running') {
       audioCtxRef.current.suspend().catch(() => {});
     }
@@ -3249,7 +3359,7 @@ function LetsTalkAppContent() {
 
   // Decline an incoming call
   const declineIncomingCall = async () => {
-    playTapSound();
+    stopAllCallTones();
     if (incomingCallPayload && firebaseUser) {
       const callId = incomingCallPayload.callId;
       handledCallIdsRef.current.add(callId);
@@ -3269,7 +3379,7 @@ function LetsTalkAppContent() {
 
   // End an active audio or video call
   const endActiveCall = async () => {
-    playTapSound();
+    stopAllCallTones();
     const callIdToClose = activeCallId;
     if (callIdToClose) {
       handledCallIdsRef.current.add(callIdToClose);
@@ -3561,7 +3671,7 @@ function LetsTalkAppContent() {
 
   const markUnreadChatForUsername = (username: string) => {
     const clean = sanitizeUsername(username);
-    if (!clean) return;
+    if (!clean || clean === sanitizeUsername(myUsername)) return;
     const isCurrentlyOpenChat =
       activeScreenRef.current === 'main' &&
       activeTabRef.current === 'chat' &&
@@ -3717,9 +3827,6 @@ function LetsTalkAppContent() {
           .sort((a, b) => a.ts - b.ts);
 
         const normalIncoming = allIncoming.filter((m) => !m.isVanish);
-        if (allIncoming.length > 0) {
-          markUnreadChatForUsername(partnerUsername);
-        }
         if (normalIncoming.length > 0) {
           ingestAndPurgeRelayedMessages(roomId, partnerUsername, normalIncoming);
         }
@@ -5027,7 +5134,9 @@ function LetsTalkAppContent() {
   }, [isSelfHoldingPtt, firebaseUser]);
 
   const liveWalkiePeerCount = Object.values(activeWalkiePeers).filter(Boolean).length;
-  const unreadChatCount = Object.values(unreadChatUsernames).filter(Boolean).length;
+  const unreadChatCount = contacts.filter(
+    (c) => !!unreadChatUsernames[sanitizeUsername(c.username)]
+  ).length;
 
   // Filter Contacts & Call History on the Home screen based on the Home Search Bar
   const normalizedHomeSearch = homeHistorySearchQuery.trim().toLowerCase().replace(/^@+/, '');
@@ -5230,7 +5339,7 @@ function LetsTalkAppContent() {
             >
               <span>Chat</span>
               {unreadChatCount > 0 && (
-                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
               )}
             </button>
             <button
@@ -6371,7 +6480,7 @@ function LetsTalkAppContent() {
                         }}
                         className={`w-full text-left bg-white hover:bg-[#F8FAFF] rounded-[20px] px-4 py-3.5 border flex items-center justify-between gap-3 transition-colors cursor-pointer ${
                           hasUnread
-                            ? 'border-emerald-300 bg-emerald-50/20'
+                            ? 'border-red-200 bg-red-50/20'
                             : 'border-blue-100'
                         }`}
                       >
@@ -6399,16 +6508,8 @@ function LetsTalkAppContent() {
                             )}
                           </div>
                           <div className="min-w-0">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <div className="text-base font-bold text-[#111827] truncate">
-                                {contact.name}
-                              </div>
-                              {hasUnread && (
-                                <span
-                                  title="New message"
-                                  className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse shrink-0"
-                                />
-                              )}
+                            <div className="text-base font-bold text-[#111827] truncate">
+                              {contact.name}
                             </div>
                             <div className="text-xs font-mono font-semibold text-[#0066FF] truncate">
                               {formatUsername(contact.username)}
@@ -6429,22 +6530,19 @@ function LetsTalkAppContent() {
                           {previewTime && (
                             <span
                               className={`text-[11px] font-semibold ${
-                                hasUnread ? 'text-emerald-600' : 'text-[#64748B]'
+                                hasUnread ? 'text-red-500' : 'text-[#64748B]'
                               }`}
                             >
                               {previewTime}
                             </span>
                           )}
-                          <span
-                            className={`relative w-9 h-9 rounded-full flex items-center justify-center ${
-                              hasUnread
-                                ? 'bg-emerald-500 text-white'
-                                : 'bg-[#EBF3FF] text-[#0066FF]'
-                            }`}
-                          >
+                          <span className="relative w-9 h-9 rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
                             <MessageSquare className="w-4 h-4" />
                             {hasUnread && (
-                              <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 border-2 border-white animate-pulse" />
+                              <span
+                                title="New message"
+                                className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-red-500 border-2 border-white animate-pulse"
+                              />
                             )}
                           </span>
                         </div>
@@ -8786,7 +8884,7 @@ function LetsTalkAppContent() {
           <div className="relative">
             <MessageSquare className="w-5 h-5" />
             {unreadChatCount > 0 && (
-              <span className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+              <span className="absolute -top-0.5 -right-1 w-2.5 h-2.5 rounded-full bg-red-500 border border-white animate-pulse" />
             )}
           </div>
           <span className="text-[11px] font-semibold mt-0.5">Chat</span>

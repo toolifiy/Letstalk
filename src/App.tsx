@@ -77,6 +77,9 @@ import {
   EyeOff,
   ChevronUp,
   Ban,
+  Music,
+  Play,
+  Square,
 } from 'lucide-react';
 
 type BottomTab = 'home' | 'profile' | 'contacts' | 'talkie' | 'chat';
@@ -941,6 +944,52 @@ function saveCallHistory(items: CallHistoryItem[]) {
   }
 }
 
+type RingtoneId = 'marimba' | 'soft_chime';
+
+interface RingtoneOption {
+  id: RingtoneId;
+  name: string;
+  subtitle: string;
+  isDefault?: boolean;
+  src: string;
+}
+
+const RINGTONE_STORAGE_KEY = 'letstalk_selected_ringtone_v1';
+
+const RINGTONE_OPTIONS: RingtoneOption[] = [
+  {
+    id: 'marimba',
+    name: 'Classic Marimba',
+    subtitle: 'Bright & crisp default incoming tune',
+    isDefault: true,
+    src: `${import.meta.env.BASE_URL}assets/aistudio/iphone_style_marimba_ringtone_v3__1__b7b334e6.mp3`,
+  },
+  {
+    id: 'soft_chime',
+    name: 'Soft Chime',
+    subtitle: 'Calm melodic caller tune',
+    src: `${import.meta.env.BASE_URL}assets/aistudio/personal_caller_tune_0dd27ee3.mp3`,
+  },
+];
+
+function loadSelectedRingtone(): RingtoneId {
+  try {
+    const raw = localStorage.getItem(RINGTONE_STORAGE_KEY);
+    if (raw === 'marimba' || raw === 'soft_chime') return raw;
+  } catch {
+    // Ignore storage errors
+  }
+  return 'marimba';
+}
+
+function saveSelectedRingtone(id: RingtoneId) {
+  try {
+    localStorage.setItem(RINGTONE_STORAGE_KEY, id);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function generateAvailableSuggestions(base: string, takenSet: Set<string>): string[] {
   const clean = sanitizeUsername(base) || 'user';
   const candidates = [
@@ -1259,6 +1308,15 @@ function LetsTalkAppContent() {
   activeTabRef.current = activeTab;
   const activeChatContactRef = useRef<ContactItem | null>(activeChatContact);
   activeChatContactRef.current = activeChatContact;
+
+  // Incoming Call Ringtone preference & Settings preview state
+  const [selectedRingtoneId, setSelectedRingtoneId] = useState<RingtoneId>(() =>
+    loadSelectedRingtone()
+  );
+  const [isRingtonePickerOpen, setIsRingtonePickerOpen] = useState(false);
+  const [previewingRingtoneId, setPreviewingRingtoneId] = useState<RingtoneId | null>(null);
+  const incomingRingtoneAudioRef = useRef<HTMLAudioElement | null>(null);
+  const ringtonePreviewAudioRef = useRef<HTMLAudioElement | null>(null);
 
   // Slide-up Bottom @username Quick Call Sheet state
   const [isSearchSheetOpen, setIsSearchSheetOpen] = useState(false);
@@ -2456,14 +2514,119 @@ function LetsTalkAppContent() {
     return () => window.clearInterval(timer);
   }, [activeScreen, callStatus]);
 
+  const stopRingtonePreview = () => {
+    const previewAudio = ringtonePreviewAudioRef.current;
+    if (previewAudio) {
+      try {
+        previewAudio.pause();
+        previewAudio.currentTime = 0;
+        previewAudio.src = '';
+      } catch {
+        // Ignore cleanup errors
+      }
+      ringtonePreviewAudioRef.current = null;
+    }
+    setPreviewingRingtoneId(null);
+  };
+
+  const toggleRingtonePreview = (id: RingtoneId) => {
+    if (previewingRingtoneId === id && ringtonePreviewAudioRef.current) {
+      stopRingtonePreview();
+      return;
+    }
+    stopRingtonePreview();
+    const chosen = RINGTONE_OPTIONS.find((r) => r.id === id) || RINGTONE_OPTIONS[0];
+    try {
+      const audio = new Audio(chosen.src);
+      audio.volume = 1;
+      audio.preload = 'auto';
+      ringtonePreviewAudioRef.current = audio;
+      setPreviewingRingtoneId(id);
+      audio.onended = () => {
+        if (ringtonePreviewAudioRef.current === audio) {
+          ringtonePreviewAudioRef.current = null;
+          setPreviewingRingtoneId(null);
+        }
+      };
+      audio.onerror = () => {
+        if (ringtonePreviewAudioRef.current === audio) {
+          ringtonePreviewAudioRef.current = null;
+          setPreviewingRingtoneId(null);
+        }
+      };
+      audio.play().catch(() => {
+        if (ringtonePreviewAudioRef.current === audio) {
+          ringtonePreviewAudioRef.current = null;
+          setPreviewingRingtoneId(null);
+        }
+      });
+    } catch {
+      setPreviewingRingtoneId(null);
+    }
+  };
+
+  const handleSelectRingtone = (id: RingtoneId) => {
+    setSelectedRingtoneId(id);
+    saveSelectedRingtone(id);
+    toggleRingtonePreview(id);
+  };
+
+  // Stop any ringtone preview automatically when leaving Settings
+  useEffect(() => {
+    if (activeScreen !== 'settings') {
+      stopRingtonePreview();
+      setIsRingtonePickerOpen(false);
+    }
+  }, [activeScreen]);
+
   // Repeating ringtone for Incoming Call screen & Outgoing Dialing tone while Ringing
   useEffect(() => {
     if (activeScreen === 'incoming') {
-      playTapSound(770, 1477);
-      const ringTimer = window.setInterval(() => {
+      stopRingtonePreview();
+      const chosen =
+        RINGTONE_OPTIONS.find((r) => r.id === selectedRingtoneId) || RINGTONE_OPTIONS[0];
+      let fallbackTimer: number | null = null;
+      let cancelled = false;
+
+      const startFallbackBeep = () => {
+        if (cancelled || fallbackTimer !== null) return;
         playTapSound(770, 1477);
-      }, 1600);
-      return () => window.clearInterval(ringTimer);
+        fallbackTimer = window.setInterval(() => {
+          playTapSound(770, 1477);
+        }, 1600);
+      };
+
+      const audio = new Audio(chosen.src);
+      audio.loop = true;
+      audio.volume = 1;
+      audio.preload = 'auto';
+      incomingRingtoneAudioRef.current = audio;
+
+      audio.onerror = () => {
+        startFallbackBeep();
+      };
+
+      audio.play().catch(() => {
+        startFallbackBeep();
+      });
+
+      return () => {
+        cancelled = true;
+        if (fallbackTimer !== null) {
+          window.clearInterval(fallbackTimer);
+          fallbackTimer = null;
+        }
+        try {
+          audio.pause();
+          audio.currentTime = 0;
+          audio.src = '';
+        } catch {
+          // Ignore audio cleanup errors
+        }
+        if (incomingRingtoneAudioRef.current === audio) {
+          incomingRingtoneAudioRef.current = null;
+        }
+      };
     }
     if (
       (activeScreen === 'audio-call' || activeScreen === 'video-call') &&
@@ -2475,7 +2638,7 @@ function LetsTalkAppContent() {
       }, 2400);
       return () => window.clearInterval(dialTimer);
     }
-  }, [activeScreen, callStatus, activeCallId]);
+  }, [activeScreen, callStatus, activeCallId, selectedRingtoneId]);
 
   // Listen for real-time incoming WebRTC calls addressed to firebaseUser.uid
   useEffect(() => {
@@ -5482,7 +5645,7 @@ function LetsTalkAppContent() {
                         Settings
                       </div>
                       <div className="text-xs font-medium text-[#526074] truncate">
-                        Audio boost, call quality &amp; privacy policy
+                        Ringtone, call quality &amp; privacy policy
                       </div>
                     </div>
                   </div>
@@ -6983,6 +7146,121 @@ function LetsTalkAppContent() {
               </div>
 
               <div className="bg-white rounded-[24px] divide-y divide-blue-50 border border-blue-100 overflow-hidden">
+                {/* Ringtone Selector Option */}
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playTapSound();
+                      setIsRingtonePickerOpen((prev) => {
+                        if (prev) stopRingtonePreview();
+                        return !prev;
+                      });
+                    }}
+                    className="w-full p-4 hover:bg-[#F8FAFF] flex items-center justify-between gap-4 text-left transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <div className="w-10 h-10 rounded-xl bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center shrink-0">
+                        <Music className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="font-bold text-sm text-[#111827]">Ringtone</div>
+                        <div className="text-xs text-slate-500 truncate">
+                          {(RINGTONE_OPTIONS.find((r) => r.id === selectedRingtoneId) || RINGTONE_OPTIONS[0]).name}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className="text-xs font-bold text-[#0066FF]">
+                        {isRingtonePickerOpen ? 'Done' : 'Change'}
+                      </span>
+                      <ChevronRight
+                        className={`w-4 h-4 text-slate-400 transition-transform duration-200 ${
+                          isRingtonePickerOpen ? 'rotate-90 text-[#0066FF]' : ''
+                        }`}
+                      />
+                    </div>
+                  </button>
+
+                  <AnimatePresence initial={false}>
+                    {isRingtonePickerOpen && (
+                      <motion.div
+                        initial={{ height: 0, opacity: 0 }}
+                        animate={{ height: 'auto', opacity: 1 }}
+                        exit={{ height: 0, opacity: 0 }}
+                        transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                        className="overflow-hidden border-t border-blue-50 bg-[#F8FBFF]"
+                      >
+                        <div className="p-3 space-y-2">
+                          {RINGTONE_OPTIONS.map((option) => {
+                            const isSelected = selectedRingtoneId === option.id;
+                            const isPlaying = previewingRingtoneId === option.id;
+                            return (
+                              <div
+                                key={option.id}
+                                className={`rounded-2xl border px-3.5 py-3 flex items-center justify-between gap-3 transition-colors ${
+                                  isSelected
+                                    ? 'bg-white border-[#0066FF] shadow-xs'
+                                    : 'bg-white/80 border-blue-100 hover:bg-white'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => handleSelectRingtone(option.id)}
+                                  className="flex-1 flex items-center gap-3 min-w-0 text-left cursor-pointer"
+                                >
+                                  <span
+                                    className={`w-5 h-5 rounded-full border-2 flex items-center justify-center shrink-0 transition-colors ${
+                                      isSelected
+                                        ? 'border-[#0066FF] bg-[#0066FF] text-white'
+                                        : 'border-slate-300 bg-white'
+                                    }`}
+                                  >
+                                    {isSelected && <Check className="w-3 h-3" strokeWidth={3} />}
+                                  </span>
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      <span className="text-sm font-bold text-[#111827] truncate">
+                                        {option.name}
+                                      </span>
+                                      {option.isDefault && (
+                                        <span className="px-1.5 py-0.5 rounded-md bg-[#EBF3FF] text-[#0066FF] text-[10px] font-extrabold shrink-0">
+                                          Default
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-xs text-[#64748B] truncate">
+                                      {option.subtitle}
+                                    </div>
+                                  </div>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => toggleRingtonePreview(option.id)}
+                                  aria-label={isPlaying ? `Stop ${option.name}` : `Preview ${option.name}`}
+                                  title={isPlaying ? 'Stop preview' : 'Play preview'}
+                                  className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                                    isPlaying
+                                      ? 'bg-[#0066FF] text-white'
+                                      : 'bg-[#EBF3FF] hover:bg-[#D7E8FF] text-[#0066FF]'
+                                  }`}
+                                >
+                                  {isPlaying ? (
+                                    <Square className="w-3.5 h-3.5 fill-current" />
+                                  ) : (
+                                    <Play className="w-4 h-4 fill-current ml-0.5" />
+                                  )}
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+
                 <div className="p-4 flex items-center justify-between gap-4">
                   <div className="flex items-center gap-3.5">
                     <div className="w-10 h-10 rounded-xl bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">

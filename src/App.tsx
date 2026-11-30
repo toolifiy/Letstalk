@@ -224,6 +224,30 @@ function getDeviceNetworkProfile(): AdaptiveCallProfile {
   return 'hd';
 }
 
+// Mobile-Phone-Grade Hardware Voice Isolation & Background Noise Suppression constraints:
+// Activates W3C/Android hardware Voice Isolation + Chromium dual-stage Neural Noise Suppression (googNoiseSuppression2)
+// + 100Hz High-Pass Traffic/Wind Filter (googHighpassFilter) while keeping autoGainControl OFF so main voice volume NEVER drops.
+function buildVoiceIsolationAudioConstraints(enableNoiseCut: boolean): MediaTrackConstraints {
+  const base: MediaTrackConstraints & Record<string, unknown> = {
+    echoCancellation: true,
+    noiseSuppression: enableNoiseCut,
+    autoGainControl: false,
+    channelCount: 1,
+    sampleRate: 48000,
+    voiceIsolation: enableNoiseCut,
+    googEchoCancellation: true,
+    googEchoCancellation2: true,
+    googDAEchoCancellation: true,
+    googNoiseSuppression: enableNoiseCut,
+    googNoiseSuppression2: enableNoiseCut,
+    googHighpassFilter: enableNoiseCut,
+    googTypingNoiseDetection: enableNoiseCut,
+    googAutoGainControl: false,
+    googAutoGainControl2: false,
+  };
+  return base as MediaTrackConstraints;
+}
+
 // 3-Gear Opus SDP tuning (keeps voice natural & non-robotic at every tier):
 // - HD (fast net): 40kbps fullband 48kHz voice, 20ms frames, In-Band FEC, dtx=0
 // - Low-Data (weak 3G/4G): 16kbps crisp voice, 20ms frames, In-Band FEC, DTX silence saving
@@ -634,12 +658,58 @@ interface AppNotification {
 }
 
 const MY_USERNAME_STORAGE_KEY = 'letstalk_permanent_username_v2';
+const AUTH_PROFILE_CACHE_KEY = 'letstalk_cached_auth_profile_v1';
 const TAKEN_USERNAMES_REGISTRY_KEY = 'letstalk_taken_usernames_registry_v2';
 const CALL_HISTORY_STORAGE_KEY = 'letstalk_call_history_v2';
 const APP_NOTIFICATIONS_STORAGE_KEY = 'letstalk_app_notifications_v1';
 const PINNED_CONTACTS_STORAGE_KEY = 'letstalk_pinned_contacts_v1';
 const BLOCKED_CONTACTS_STORAGE_KEY = 'letstalk_blocked_contacts_v1';
 const CHAT_THREADS_STORAGE_KEY = 'letstalk_chat_threads_v1';
+const UNREAD_CHATS_STORAGE_KEY = 'letstalk_unread_chats_v1';
+
+interface CachedAuthProfile {
+  uid: string;
+  email: string;
+  name: string;
+  username: string;
+  photoUrl: string | null;
+}
+
+function loadCachedAuthProfile(): CachedAuthProfile | null {
+  try {
+    const raw = localStorage.getItem(AUTH_PROFILE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.uid === 'string' && parsed.uid.length > 0) {
+      return {
+        uid: parsed.uid,
+        email: typeof parsed.email === 'string' ? parsed.email : '',
+        name: typeof parsed.name === 'string' ? parsed.name : '',
+        username: typeof parsed.username === 'string' ? sanitizeUsername(parsed.username) : '',
+        photoUrl: typeof parsed.photoUrl === 'string' && parsed.photoUrl ? parsed.photoUrl : null,
+      };
+    }
+  } catch {
+    // Ignore storage read error
+  }
+  return null;
+}
+
+function saveCachedAuthProfile(profile: CachedAuthProfile) {
+  try {
+    localStorage.setItem(AUTH_PROFILE_CACHE_KEY, JSON.stringify(profile));
+  } catch {
+    // Ignore storage write error
+  }
+}
+
+function clearCachedAuthProfile() {
+  try {
+    localStorage.removeItem(AUTH_PROFILE_CACHE_KEY);
+  } catch {
+    // Ignore storage error
+  }
+}
 
 function loadChatThreads(): Record<string, ChatMessage[]> {
   try {
@@ -671,6 +741,43 @@ function saveChatThreads(threads: Record<string, ChatMessage[]>) {
       }));
     });
     localStorage.setItem(CHAT_THREADS_STORAGE_KEY, JSON.stringify(sanitized));
+  } catch {
+    // Ignore storage write error
+  }
+}
+
+function loadUnreadChats(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(UNREAD_CHATS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const cleanMap: Record<string, boolean> = {};
+        Object.entries(parsed).forEach(([k, v]) => {
+          const clean = sanitizeUsername(k);
+          if (clean && v === true) {
+            cleanMap[clean] = true;
+          }
+        });
+        return cleanMap;
+      }
+    }
+  } catch {
+    // Ignore storage read error
+  }
+  return {};
+}
+
+function saveUnreadChats(unreadMap: Record<string, boolean>) {
+  try {
+    const cleanMap: Record<string, boolean> = {};
+    Object.entries(unreadMap).forEach(([k, v]) => {
+      const clean = sanitizeUsername(k);
+      if (clean && v === true) {
+        cleanMap[clean] = true;
+      }
+    });
+    localStorage.setItem(UNREAD_CHATS_STORAGE_KEY, JSON.stringify(cleanMap));
   } catch {
     // Ignore storage write error
   }
@@ -1023,17 +1130,35 @@ function DynamicSignalBarsIcon({ quality }: { quality: NetworkQuality }) {
 }
 
 function LetsTalkAppContent() {
-  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [cachedProfile] = useState<CachedAuthProfile | null>(() => loadCachedAuthProfile());
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(() => auth.currentUser);
   const [authError, setAuthError] = useState<string | null>(null);
   const [isSigningIn, setIsSigningIn] = useState(false);
-  const [isGoogleConnected, setIsGoogleConnected] = useState(false);
-  const [userEmail, setUserEmail] = useState('');
-  const [myName, setMyName] = useState('');
-  const [userPhotoUrl, setUserPhotoUrl] = useState<string | null>(null);
+  const [isGoogleConnected, setIsGoogleConnected] = useState<boolean>(() =>
+    Boolean(auth.currentUser || cachedProfile)
+  );
+  const [userEmail, setUserEmail] = useState<string>(
+    () => auth.currentUser?.email || cachedProfile?.email || ''
+  );
+  const [myName, setMyName] = useState<string>(
+    () => auth.currentUser?.displayName || cachedProfile?.name || ''
+  );
+  const [userPhotoUrl, setUserPhotoUrl] = useState<string | null>(
+    () => auth.currentUser?.photoURL || cachedProfile?.photoUrl || null
+  );
   const [profileCreatedAt, setProfileCreatedAt] = useState<Timestamp | null>(null);
 
-  // Unique @username state (only populated when user is signed in) & Global Taken Usernames Registry
-  const [myUsername, setMyUsername] = useState<string>('');
+  // Unique @username state (hydrated immediately from cache so returning users see no login flash)
+  const [myUsername, setMyUsername] = useState<string>(() => {
+    try {
+      return (
+        cachedProfile?.username ||
+        sanitizeUsername(localStorage.getItem(MY_USERNAME_STORAGE_KEY) || '')
+      );
+    } catch {
+      return cachedProfile?.username || '';
+    }
+  });
   const [takenUsernames, setTakenUsernames] = useState<string[]>(() => loadTakenUsernamesRegistry());
   const [cloudCheckingUsername, setCloudCheckingUsername] = useState(false);
   const [cloudTakenMap, setCloudTakenMap] = useState<Record<string, boolean>>({});
@@ -1120,7 +1245,20 @@ function LetsTalkAppContent() {
   const [copiedDetailUsername, setCopiedDetailUsername] = useState(false);
   const [copiedMyUsername, setCopiedMyUsername] = useState(false);
   const [contactPhotos, setContactPhotos] = useState<Record<string, string>>({});
-  const fetchedContactPhotosRef = useRef<Set<string>>(new Set());
+  const [contactPresenceMap, setContactPresenceMap] = useState<
+    Record<string, { isOnline: boolean; lastSeenMs: number }>
+  >({});
+  const [presenceClockNow, setPresenceClockNow] = useState<number>(() => Date.now());
+  const presenceUnsubsRef = useRef<Map<string, () => void>>(new Map());
+  const [unreadChatUsernames, setUnreadChatUsernames] = useState<Record<string, boolean>>(() =>
+    loadUnreadChats()
+  );
+  const activeScreenRef = useRef<ActiveScreen>(activeScreen);
+  activeScreenRef.current = activeScreen;
+  const activeTabRef = useRef<BottomTab>(activeTab);
+  activeTabRef.current = activeTab;
+  const activeChatContactRef = useRef<ContactItem | null>(activeChatContact);
+  activeChatContactRef.current = activeChatContact;
 
   // Slide-up Bottom @username Quick Call Sheet state
   const [isSearchSheetOpen, setIsSearchSheetOpen] = useState(false);
@@ -1251,7 +1389,14 @@ function LetsTalkAppContent() {
               const clean = sanitizeUsername(data.username);
               setMyUsername(clean);
               localStorage.setItem(MY_USERNAME_STORAGE_KEY, clean);
-              // Ensure /usernames/{clean} also exists in Firestore for incoming call lookup & photo sync
+              saveCachedAuthProfile({
+                uid: user.uid,
+                email: user.email || '',
+                name: displayName,
+                username: clean,
+                photoUrl: user.photoURL || null,
+              });
+              // Ensure /usernames/{clean} also exists in Firestore for incoming call lookup, photo sync & online presence
               const unameSnap = await getDoc(doc(db, 'usernames', clean));
               const safePhotoUrl = (user.photoURL || '').slice(0, 500);
               if (!unameSnap.exists()) {
@@ -1260,15 +1405,15 @@ function LetsTalkAppContent() {
                   username: clean,
                   displayName,
                   photoUrl: safePhotoUrl,
+                  isOnline: true,
+                  lastSeenAt: serverTimestamp(),
                   createdAt: serverTimestamp(),
                 });
-              } else if (
-                unameSnap.data()?.uid === user.uid &&
-                safePhotoUrl &&
-                unameSnap.data()?.photoUrl !== safePhotoUrl
-              ) {
+              } else if (unameSnap.data()?.uid === user.uid) {
                 updateDoc(doc(db, 'usernames', clean), {
-                  photoUrl: safePhotoUrl,
+                  ...(safePhotoUrl ? { photoUrl: safePhotoUrl } : {}),
+                  isOnline: true,
+                  lastSeenAt: serverTimestamp(),
                 }).catch(() => {});
               }
             }
@@ -1299,6 +1444,8 @@ function LetsTalkAppContent() {
               username: chosenUsername,
               displayName,
               photoUrl: safePhotoUrl,
+              isOnline: true,
+              lastSeenAt: serverTimestamp(),
               createdAt: serverTimestamp(),
             });
             batch.set(doc(db, 'users', user.uid), {
@@ -1311,6 +1458,13 @@ function LetsTalkAppContent() {
             await batch.commit();
             setMyUsername(chosenUsername);
             localStorage.setItem(MY_USERNAME_STORAGE_KEY, chosenUsername);
+            saveCachedAuthProfile({
+              uid: user.uid,
+              email: user.email || '',
+              name: displayName,
+              username: chosenUsername,
+              photoUrl: user.photoURL || null,
+            });
             const updatedSnap = await getDoc(doc(db, 'users', user.uid));
             if (updatedSnap.exists() && updatedSnap.data().createdAt) {
               setProfileCreatedAt(updatedSnap.data().createdAt as Timestamp);
@@ -1320,6 +1474,7 @@ function LetsTalkAppContent() {
           handleFirestoreError(err, OperationType.GET, userDocPath);
         }
       } else {
+        clearCachedAuthProfile();
         setIsGoogleConnected(false);
         setUserEmail('');
         setMyName('');
@@ -1364,46 +1519,153 @@ function LetsTalkAppContent() {
     return () => unsubscribeContacts();
   }, [firebaseUser]);
 
-  // 2b. Fetch public profile photoUrl from /usernames/{username} for saved contacts
+  // 2b. Real-time Firestore listener on /usernames/{username} for live profile photo & Instagram-style Online dot
   useEffect(() => {
-    const usernamesToFetch = Array.from(
-      new Set([
+    const trackedUsernames = new Set<string>(
+      [
         ...contacts.map((c) => sanitizeUsername(c.username)),
-        ...(detailContactUsername ? [sanitizeUsername(detailContactUsername)] : []),
-      ])
-    ).filter((u) => u.length >= 3 && !fetchedContactPhotosRef.current.has(u));
+        ...callHistory.map((h) => sanitizeUsername(h.username)),
+        detailContactUsername ? sanitizeUsername(detailContactUsername) : '',
+        activeChatContact ? sanitizeUsername(activeChatContact.username) : '',
+        walkiePartner ? sanitizeUsername(walkiePartner.username) : '',
+        selectedContact ? sanitizeUsername(selectedContact.username) : '',
+      ].filter((u) => u.length >= 3)
+    );
 
-    if (usernamesToFetch.length === 0) return;
+    const activeMap = presenceUnsubsRef.current;
 
-    let cancelled = false;
-    usernamesToFetch.forEach((u) => fetchedContactPhotosRef.current.add(u));
-
-    Promise.all(
-      usernamesToFetch.map(async (uname) => {
-        try {
-          const snap = await getDoc(doc(db, 'usernames', uname));
-          if (!snap.exists()) return null;
-          const url = String(snap.data()?.photoUrl || '').trim();
-          return url ? ([uname, url] as const) : null;
-        } catch {
-          return null;
-        }
-      })
-    ).then((results) => {
-      if (cancelled) return;
-      const updates: Record<string, string> = {};
-      results.forEach((entry) => {
-        if (entry) updates[entry[0]] = entry[1];
-      });
-      if (Object.keys(updates).length > 0) {
-        setContactPhotos((prev) => ({ ...prev, ...updates }));
+    // Unsubscribe from usernames no longer tracked
+    Array.from(activeMap.keys()).forEach((uname) => {
+      if (!trackedUsernames.has(uname)) {
+        const unsub = activeMap.get(uname);
+        if (unsub) unsub();
+        activeMap.delete(uname);
       }
     });
 
+    // Subscribe to newly tracked usernames for live photoUrl + isOnline + lastSeenAt
+    trackedUsernames.forEach((uname) => {
+      if (activeMap.has(uname)) return;
+      const unsub = onSnapshot(
+        doc(db, 'usernames', uname),
+        (snap) => {
+          if (!snap.exists()) {
+            setContactPresenceMap((prev) => ({
+              ...prev,
+              [uname]: { isOnline: false, lastSeenMs: 0 },
+            }));
+            return;
+          }
+          const data = snap.data();
+          const url = String(data?.photoUrl || '').trim();
+          if (url) {
+            setContactPhotos((prev) => (prev[uname] === url ? prev : { ...prev, [uname]: url }));
+          }
+          const isOnline = data?.isOnline === true;
+          const lastSeenMs =
+            data?.lastSeenAt && typeof data.lastSeenAt.toMillis === 'function'
+              ? data.lastSeenAt.toMillis()
+              : 0;
+          setContactPresenceMap((prev) => ({
+            ...prev,
+            [uname]: { isOnline, lastSeenMs },
+          }));
+        },
+        () => {}
+      );
+      activeMap.set(uname, unsub);
+    });
+  }, [
+    contacts,
+    callHistory,
+    detailContactUsername,
+    activeChatContact,
+    walkiePartner,
+    selectedContact,
+  ]);
+
+  // Clean up all username presence listeners on unmount
+  useEffect(() => {
+    const activeMap = presenceUnsubsRef.current;
     return () => {
-      cancelled = true;
+      activeMap.forEach((unsub) => unsub());
+      activeMap.clear();
     };
-  }, [contacts, detailContactUsername]);
+  }, []);
+
+  // 2c. Live Online Presence Heartbeat for the signed-in user on /usernames/{myUsername}
+  useEffect(() => {
+    const cleanMyUname = sanitizeUsername(myUsername);
+    if (!firebaseUser || cleanMyUname.length < 3) return;
+
+    const userClaimRef = doc(db, 'usernames', cleanMyUname);
+    const publishPresence = (online: boolean) => {
+      if (!auth.currentUser || auth.currentUser.uid !== firebaseUser.uid) return;
+      updateDoc(userClaimRef, {
+        isOnline: online,
+        lastSeenAt: serverTimestamp(),
+      }).catch(() => {});
+    };
+
+    if (document.visibilityState === 'visible' && navigator.onLine !== false) {
+      publishPresence(true);
+    }
+
+    const heartbeatId = window.setInterval(() => {
+      setPresenceClockNow(Date.now());
+      if (document.visibilityState === 'visible' && navigator.onLine !== false) {
+        publishPresence(true);
+      }
+    }, 35000);
+
+    const clockTickId = window.setInterval(() => {
+      setPresenceClockNow(Date.now());
+    }, 15000);
+
+    const handleVisibilityChange = () => {
+      setPresenceClockNow(Date.now());
+      if (document.visibilityState === 'visible') {
+        publishPresence(true);
+      } else {
+        publishPresence(false);
+      }
+    };
+
+    const handlePageHide = () => {
+      publishPresence(false);
+    };
+
+    const handleOnline = () => {
+      if (document.visibilityState === 'visible') {
+        publishPresence(true);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      window.clearInterval(heartbeatId);
+      window.clearInterval(clockTickId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [firebaseUser, myUsername]);
+
+  const isUsernameOnline = (username: string): boolean => {
+    const clean = sanitizeUsername(username);
+    if (!clean) return false;
+    if (clean === sanitizeUsername(myUsername)) {
+      return isGoogleConnected;
+    }
+    const presence = contactPresenceMap[clean];
+    if (!presence || !presence.isOnline || presence.lastSeenMs <= 0) return false;
+    return presenceClockNow - presence.lastSeenMs < 95000;
+  };
 
   // 3. Live Cloud check on `/usernames/{cleanDraft}` whenever typing in the Claim Modal
   const cleanDraft = sanitizeUsername(usernameDraft);
@@ -1744,6 +2006,17 @@ function LetsTalkAppContent() {
   };
 
   const handleSignOut = async () => {
+    const cleanMyUname = sanitizeUsername(myUsername);
+    if (firebaseUser && cleanMyUname.length >= 3) {
+      try {
+        await updateDoc(doc(db, 'usernames', cleanMyUname), {
+          isOnline: false,
+          lastSeenAt: serverTimestamp(),
+        });
+      } catch {
+        // Ignore offline status update error during sign-out
+      }
+    }
     try {
       await signOut(auth);
     } catch {
@@ -1757,6 +2030,7 @@ function LetsTalkAppContent() {
     setMyUsername('');
     setUserPhotoUrl(null);
     setContacts([]);
+    clearCachedAuthProfile();
     try {
       localStorage.removeItem(MY_USERNAME_STORAGE_KEY);
     } catch {
@@ -1810,6 +2084,8 @@ function LetsTalkAppContent() {
           username: cleanDraft,
           displayName,
           photoUrl: (firebaseUser.photoURL || '').slice(0, 500),
+          isOnline: true,
+          lastSeenAt: serverTimestamp(),
           createdAt: serverTimestamp(),
         });
 
@@ -2125,11 +2401,9 @@ function LetsTalkAppContent() {
     if (!currentAudioTrack) return;
 
     try {
-      await currentAudioTrack.applyConstraints({
-        echoCancellation: true,
-        noiseSuppression: nextNoiseCut,
-        autoGainControl: false,
-      });
+      await currentAudioTrack.applyConstraints(
+        buildVoiceIsolationAudioConstraints(nextNoiseCut)
+      );
     } catch {
       // Fallback to hardware stream re-acquisition below
     }
@@ -2137,12 +2411,7 @@ function LetsTalkAppContent() {
     if (navigator.mediaDevices?.getUserMedia && localStreamRef.current) {
       try {
         const freshAudioStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: nextNoiseCut,
-            autoGainControl: false,
-            channelCount: 1,
-          },
+          audio: buildVoiceIsolationAudioConstraints(nextNoiseCut),
           video: false,
         });
         const newAudioTrack = freshAudioStream.getAudioTracks()[0];
@@ -2318,12 +2587,7 @@ function LetsTalkAppContent() {
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: isNoiseCut,
-          autoGainControl: false,
-          channelCount: 1,
-        },
+        audio: buildVoiceIsolationAudioConstraints(isNoiseCut),
         video:
           mode === 'video'
             ? {
@@ -2359,7 +2623,7 @@ function LetsTalkAppContent() {
       if (mode === 'video') {
         try {
           const audioOnlyStream = await navigator.mediaDevices.getUserMedia({
-            audio: true,
+            audio: buildVoiceIsolationAudioConstraints(isNoiseCut),
             video: false,
           });
           localStreamRef.current = audioOnlyStream;
@@ -3120,8 +3384,37 @@ function LetsTalkAppContent() {
     void initiateWebRTCCall(target, 'video');
   };
 
+  const clearUnreadChatForUsername = (username: string) => {
+    const clean = sanitizeUsername(username);
+    if (!clean) return;
+    setUnreadChatUsernames((prev) => {
+      if (!prev[clean]) return prev;
+      const next = { ...prev };
+      delete next[clean];
+      saveUnreadChats(next);
+      return next;
+    });
+  };
+
+  const markUnreadChatForUsername = (username: string) => {
+    const clean = sanitizeUsername(username);
+    if (!clean) return;
+    const isCurrentlyOpenChat =
+      activeScreenRef.current === 'main' &&
+      activeTabRef.current === 'chat' &&
+      sanitizeUsername(activeChatContactRef.current?.username || '') === clean;
+    if (isCurrentlyOpenChat) return;
+    setUnreadChatUsernames((prev) => {
+      if (prev[clean]) return prev;
+      const next = { ...prev, [clean]: true };
+      saveUnreadChats(next);
+      return next;
+    });
+  };
+
   const openChatWithContact = (contact: ContactItem) => {
     playTapSound();
+    clearUnreadChatForUsername(contact.username);
     setExpandedContactId(null);
     setShowDetailMenu(false);
     setIsSearchSheetOpen(false);
@@ -3185,6 +3478,9 @@ function LetsTalkAppContent() {
       const existingIds = new Set(existing.map((m) => m.id));
       const newlyAdded = toMerge.filter((m) => !existingIds.has(m.id));
       if (newlyAdded.length === 0) return prev;
+      if (newlyAdded.some((m) => m.sender === 'them')) {
+        markUnreadChatForUsername(cleanPartner);
+      }
       const next = {
         ...prev,
         [cleanPartner]: [...existing, ...newlyAdded],
@@ -3237,7 +3533,7 @@ function LetsTalkAppContent() {
             where(roleField, '==', firebaseUser.uid)
           )
         );
-        const normalIncoming = msgsSnap.docs
+        const allIncoming = msgsSnap.docs
           .map((d) => {
             const data = d.data();
             const ts =
@@ -3254,9 +3550,13 @@ function LetsTalkAppContent() {
               ts,
             };
           })
-          .filter((m) => !m.isVanish && m.senderUid !== firebaseUser.uid)
+          .filter((m) => m.senderUid !== firebaseUser.uid)
           .sort((a, b) => a.ts - b.ts);
 
+        const normalIncoming = allIncoming.filter((m) => !m.isVanish);
+        if (allIncoming.length > 0) {
+          markUnreadChatForUsername(partnerUsername);
+        }
         if (normalIncoming.length > 0) {
           ingestAndPurgeRelayedMessages(roomId, partnerUsername, normalIncoming);
         }
@@ -3399,6 +3699,7 @@ function LetsTalkAppContent() {
     setVanishMessages([]);
     setVanishPullPx(0);
     vanishMessageIdsRef.current = [];
+    clearUnreadChatForUsername(activeChatContact.username);
 
     if (!firebaseUser) return;
 
@@ -3867,18 +4168,31 @@ function LetsTalkAppContent() {
     return 0;
   });
 
-  // Listen to active Walkie-Talkie rooms so Talkie tab highlights friends currently waiting live
+  // Listen to active Walkie-Talkie rooms so Talkie tab green dot lights up ONLY when someone is actively pressing the mic to talk to us
   useEffect(() => {
     if (!firebaseUser) {
       setActiveWalkiePeers({});
       return;
     }
 
-    const peersAsUser1: Record<string, boolean> = {};
-    const peersAsUser2: Record<string, boolean> = {};
+    const talkingPeersAsUser1: Record<string, number> = {};
+    const talkingPeersAsUser2: Record<string, number> = {};
+    const TALKIE_HOLD_MAX_AGE_MS = 45000;
 
     const syncCombinedPeers = () => {
-      setActiveWalkiePeers({ ...peersAsUser1, ...peersAsUser2 });
+      const now = Date.now();
+      const nextActive: Record<string, boolean> = {};
+      Object.entries(talkingPeersAsUser1).forEach(([uname, updatedMs]) => {
+        if (now - updatedMs < TALKIE_HOLD_MAX_AGE_MS) {
+          nextActive[uname] = true;
+        }
+      });
+      Object.entries(talkingPeersAsUser2).forEach(([uname, updatedMs]) => {
+        if (now - updatedMs < TALKIE_HOLD_MAX_AGE_MS) {
+          nextActive[uname] = true;
+        }
+      });
+      setActiveWalkiePeers(nextActive);
     };
 
     const q1 = query(collection(db, 'walkie'), where('user1Uid', '==', firebaseUser.uid));
@@ -3887,12 +4201,21 @@ function LetsTalkAppContent() {
     const unsub1 = onSnapshot(
       q1,
       (snap) => {
-        Object.keys(peersAsUser1).forEach((k) => delete peersAsUser1[k]);
+        Object.keys(talkingPeersAsUser1).forEach((k) => delete talkingPeersAsUser1[k]);
         snap.docs.forEach((d) => {
           const data = d.data();
           const partnerUname = sanitizeUsername(String(data.user2Username || ''));
-          if (partnerUname && data.user2Active === true) {
-            peersAsUser1[partnerUname] = true;
+          const updatedMs =
+            data.updatedAt && typeof data.updatedAt.toMillis === 'function'
+              ? data.updatedAt.toMillis()
+              : 0;
+          if (
+            partnerUname &&
+            data.user2Active === true &&
+            data.user2Talking === true &&
+            updatedMs > 0
+          ) {
+            talkingPeersAsUser1[partnerUname] = updatedMs;
           }
         });
         syncCombinedPeers();
@@ -3905,12 +4228,21 @@ function LetsTalkAppContent() {
     const unsub2 = onSnapshot(
       q2,
       (snap) => {
-        Object.keys(peersAsUser2).forEach((k) => delete peersAsUser2[k]);
+        Object.keys(talkingPeersAsUser2).forEach((k) => delete talkingPeersAsUser2[k]);
         snap.docs.forEach((d) => {
           const data = d.data();
           const partnerUname = sanitizeUsername(String(data.user1Username || ''));
-          if (partnerUname && data.user1Active === true) {
-            peersAsUser2[partnerUname] = true;
+          const updatedMs =
+            data.updatedAt && typeof data.updatedAt.toMillis === 'function'
+              ? data.updatedAt.toMillis()
+              : 0;
+          if (
+            partnerUname &&
+            data.user1Active === true &&
+            data.user1Talking === true &&
+            updatedMs > 0
+          ) {
+            talkingPeersAsUser2[partnerUname] = updatedMs;
           }
         });
         syncCombinedPeers();
@@ -3920,7 +4252,10 @@ function LetsTalkAppContent() {
       }
     );
 
+    const expiryTimer = window.setInterval(syncCombinedPeers, 4000);
+
     return () => {
+      window.clearInterval(expiryTimer);
       unsub1();
       unsub2();
     };
@@ -4228,12 +4563,7 @@ function LetsTalkAppContent() {
       let micStream: MediaStream;
       try {
         micStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: false,
-            channelCount: 1,
-          },
+          audio: buildVoiceIsolationAudioConstraints(true),
           video: false,
         });
       } catch {
@@ -4491,7 +4821,7 @@ function LetsTalkAppContent() {
     }
   };
 
-  // Release Push-to-Talk on blur and auto-leave Walkie room if navigating to any other screen
+  // Release Push-to-Talk on blur/hide and auto-leave Walkie room if navigating to any other screen
   useEffect(() => {
     if (activeScreen !== 'walkie-talkie') {
       if (walkieRoomMetaRef.current || walkieLocalStreamRef.current) {
@@ -4499,16 +4829,42 @@ function LetsTalkAppContent() {
       }
       return;
     }
-    const handleBlur = () => {
+    const handleRelease = () => {
       if (walkieSelfHoldingRef.current) {
         setWalkiePushToTalkActive(false);
       }
     };
-    window.addEventListener('blur', handleBlur);
-    return () => window.removeEventListener('blur', handleBlur);
+    const handleVis = () => {
+      if (document.visibilityState === 'hidden') {
+        handleRelease();
+      }
+    };
+    window.addEventListener('blur', handleRelease);
+    window.addEventListener('pagehide', handleRelease);
+    document.addEventListener('visibilitychange', handleVis);
+    return () => {
+      window.removeEventListener('blur', handleRelease);
+      window.removeEventListener('pagehide', handleRelease);
+      document.removeEventListener('visibilitychange', handleVis);
+    };
   }, [activeScreen]);
 
+  // Keep Firestore updatedAt fresh while user continuously holds the Push-to-Talk mic button
+  useEffect(() => {
+    if (!isSelfHoldingPtt || !firebaseUser) return;
+    const holdRefreshId = window.setInterval(() => {
+      const meta = walkieRoomMetaRef.current;
+      if (!meta || !walkieSelfHoldingRef.current) return;
+      const payload = meta.isUser1
+        ? { user1Talking: true, updatedAt: serverTimestamp() }
+        : { user2Talking: true, updatedAt: serverTimestamp() };
+      updateDoc(doc(db, 'walkie', meta.roomId), payload).catch(() => {});
+    }, 15000);
+    return () => window.clearInterval(holdRefreshId);
+  }, [isSelfHoldingPtt, firebaseUser]);
+
   const liveWalkiePeerCount = Object.values(activeWalkiePeers).filter(Boolean).length;
+  const unreadChatCount = Object.values(unreadChatUsernames).filter(Boolean).length;
 
   // Filter Contacts & Call History on the Home screen based on the Home Search Bar
   const normalizedHomeSearch = homeHistorySearchQuery.trim().toLowerCase().replace(/^@+/, '');
@@ -4703,13 +5059,16 @@ function LetsTalkAppContent() {
                 setActiveScreen('main');
                 setActiveTab('chat');
               }}
-              className={`whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+              className={`whitespace-nowrap shrink-0 cursor-pointer transition-colors flex items-center gap-1.5 ${
                 activeScreen === 'main' && activeTab === 'chat'
                   ? 'text-[#0066FF]'
                   : 'hover:text-slate-900'
               }`}
             >
-              Chat
+              <span>Chat</span>
+              {unreadChatCount > 0 && (
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+              )}
             </button>
             <button
               type="button"
@@ -4845,20 +5204,28 @@ function LetsTalkAppContent() {
                             onClick={() => openContactDetail(historyContact, 'home')}
                             className="flex items-center gap-3.5 min-w-0 flex-1 text-left rounded-2xl py-0.5 -ml-1 pl-1 hover:bg-slate-50 active:bg-blue-50/60 transition-colors cursor-pointer"
                           >
-                            {historyPhotoUrl ? (
-                              <img
-                                src={historyPhotoUrl}
-                                alt={item.contactName}
-                                referrerPolicy="no-referrer"
-                                className="w-11 h-11 rounded-full object-cover border border-blue-100 shrink-0"
-                              />
-                            ) : (
-                              <div
-                                className={`w-11 h-11 rounded-full ${item.avatarColor} text-white font-bold text-lg flex items-center justify-center shrink-0`}
-                              >
-                                {item.initial}
-                              </div>
-                            )}
+                            <div className="relative shrink-0">
+                              {historyPhotoUrl ? (
+                                <img
+                                  src={historyPhotoUrl}
+                                  alt={item.contactName}
+                                  referrerPolicy="no-referrer"
+                                  className="w-11 h-11 rounded-full object-cover border border-blue-100"
+                                />
+                              ) : (
+                                <div
+                                  className={`w-11 h-11 rounded-full ${item.avatarColor} text-white font-bold text-lg flex items-center justify-center`}
+                                >
+                                  {item.initial}
+                                </div>
+                              )}
+                              {isUsernameOnline(cleanItemUname) && (
+                                <span
+                                  title="Online"
+                                  className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-[#22C55E] border-2 border-white"
+                                />
+                              )}
+                            </div>
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-2 min-w-0">
                                 <span className="text-[15px] font-bold text-[#111827] truncate">
@@ -4979,18 +5346,24 @@ function LetsTalkAppContent() {
                 ) : (
                   <>
                     <div className="flex items-center gap-3.5 min-w-0">
-                      {userPhotoUrl ? (
-                        <img
-                          src={userPhotoUrl}
-                          alt={myName}
-                          referrerPolicy="no-referrer"
-                          className="w-16 h-16 rounded-full object-cover border-2 border-[#0066FF] shrink-0"
+                      <div className="relative shrink-0">
+                        {userPhotoUrl ? (
+                          <img
+                            src={userPhotoUrl}
+                            alt={myName}
+                            referrerPolicy="no-referrer"
+                            className="w-16 h-16 rounded-full object-cover border-2 border-[#0066FF]"
+                          />
+                        ) : (
+                          <div className="w-16 h-16 rounded-full bg-gradient-to-br from-[#3594FF] to-[#0055D4] flex items-center justify-center">
+                            <User className="w-8 h-8 text-white fill-white" />
+                          </div>
+                        )}
+                        <span
+                          title="Online"
+                          className="absolute bottom-0.5 right-0.5 w-4 h-4 rounded-full bg-[#22C55E] border-2 border-white"
                         />
-                      ) : (
-                        <div className="w-16 h-16 rounded-full bg-gradient-to-br from-[#3594FF] to-[#0055D4] flex items-center justify-center shrink-0">
-                          <User className="w-8 h-8 text-white fill-white" />
-                        </div>
-                      )}
+                      </div>
                       <div className="min-w-0 flex-1">
                         <h3 className="text-[19px] font-extrabold text-[#111827] truncate leading-snug">
                           {myName || 'LetsTalk User'}
@@ -5215,27 +5588,35 @@ function LetsTalkAppContent() {
                             }}
                             className="flex-1 flex items-center gap-3.5 min-w-0 text-left cursor-pointer py-0.5"
                           >
-                            {photoUrl ? (
-                              <img
-                                src={photoUrl}
-                                alt={contact.name}
-                                referrerPolicy="no-referrer"
-                                onError={() => {
-                                  setContactPhotos((prev) => {
-                                    const next = { ...prev };
-                                    delete next[cleanUname];
-                                    return next;
-                                  });
-                                }}
-                                className="w-12 h-12 rounded-full object-cover shrink-0 border border-blue-100"
-                              />
-                            ) : (
-                              <div
-                                className={`w-12 h-12 rounded-full ${contact.avatarColor} text-white font-bold text-xl flex items-center justify-center shrink-0`}
-                              >
-                                {contact.initial}
-                              </div>
-                            )}
+                            <div className="relative shrink-0">
+                              {photoUrl ? (
+                                <img
+                                  src={photoUrl}
+                                  alt={contact.name}
+                                  referrerPolicy="no-referrer"
+                                  onError={() => {
+                                    setContactPhotos((prev) => {
+                                      const next = { ...prev };
+                                      delete next[cleanUname];
+                                      return next;
+                                    });
+                                  }}
+                                  className="w-12 h-12 rounded-full object-cover border border-blue-100"
+                                />
+                              ) : (
+                                <div
+                                  className={`w-12 h-12 rounded-full ${contact.avatarColor} text-white font-bold text-xl flex items-center justify-center`}
+                                >
+                                  {contact.initial}
+                                </div>
+                              )}
+                              {isUsernameOnline(cleanUname) && (
+                                <span
+                                  title="Online"
+                                  className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-[#22C55E] border-2 border-white"
+                                />
+                              )}
+                            </div>
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-1.5 min-w-0">
                                 <span className="text-base font-bold text-[#111827] truncate">
@@ -5432,8 +5813,18 @@ function LetsTalkAppContent() {
                                 {contact.initial}
                               </div>
                             )}
-                            {isPeerLive && (
-                              <span className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-500 border-2 border-white animate-pulse" />
+                            {isPeerLive ? (
+                              <span
+                                title="Talking now"
+                                className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-500 border-2 border-white animate-pulse"
+                              />
+                            ) : (
+                              isUsernameOnline(cleanUname) && (
+                                <span
+                                  title="Online"
+                                  className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-[#22C55E] border-2 border-white"
+                                />
+                              )
                             )}
                           </div>
 
@@ -5443,8 +5834,8 @@ function LetsTalkAppContent() {
                                 {contact.name}
                               </span>
                               {isPeerLive && (
-                                <span className="text-[11px] font-extrabold text-emerald-600 shrink-0">
-                                  Live now
+                                <span className="text-[11px] font-extrabold text-emerald-600 shrink-0 animate-pulse">
+                                  Talking now...
                                 </span>
                               )}
                             </div>
@@ -5507,20 +5898,28 @@ function LetsTalkAppContent() {
                       <ArrowLeft className="w-5 h-5" />
                     </button>
 
-                    {partnerPhotoUrl ? (
-                      <img
-                        src={partnerPhotoUrl}
-                        alt={walkiePartner.name}
-                        referrerPolicy="no-referrer"
-                        className="w-11 h-11 rounded-full object-cover border border-blue-100 shrink-0"
-                      />
-                    ) : (
-                      <div
-                        className={`w-11 h-11 rounded-full ${walkiePartner.avatarColor} text-white font-bold text-lg flex items-center justify-center shrink-0`}
-                      >
-                        {walkiePartner.initial}
-                      </div>
-                    )}
+                    <div className="relative shrink-0">
+                      {partnerPhotoUrl ? (
+                        <img
+                          src={partnerPhotoUrl}
+                          alt={walkiePartner.name}
+                          referrerPolicy="no-referrer"
+                          className="w-11 h-11 rounded-full object-cover border border-blue-100"
+                        />
+                      ) : (
+                        <div
+                          className={`w-11 h-11 rounded-full ${walkiePartner.avatarColor} text-white font-bold text-lg flex items-center justify-center`}
+                        >
+                          {walkiePartner.initial}
+                        </div>
+                      )}
+                      {isUsernameOnline(partnerCleanUname) && (
+                        <span
+                          title="Online"
+                          className="absolute bottom-0 right-0 w-3 h-3 rounded-full bg-[#22C55E] border-2 border-white"
+                        />
+                      )}
+                    </div>
 
                     <div className="min-w-0">
                       <h2 className="text-base sm:text-lg font-extrabold text-[#111827] truncate">
@@ -5795,40 +6194,69 @@ function LetsTalkAppContent() {
                       : cloudPreview?.text || 'Tap to open chat';
                     const previewTime = lastMsg?.time || cloudPreview?.time || '';
 
+                    const hasUnread = !!unreadChatUsernames[cleanUname];
+
                     return (
                       <button
                         key={contact.id}
                         type="button"
                         onClick={() => {
                           playTapSound();
+                          clearUnreadChatForUsername(contact.username);
                           setActiveChatContact(contact);
                           setSelectedContact(contact);
                         }}
-                        className="w-full text-left bg-white hover:bg-[#F8FAFF] rounded-[20px] px-4 py-3.5 border border-blue-100 flex items-center justify-between gap-3 transition-colors cursor-pointer"
+                        className={`w-full text-left bg-white hover:bg-[#F8FAFF] rounded-[20px] px-4 py-3.5 border flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                          hasUnread
+                            ? 'border-emerald-300 bg-emerald-50/20'
+                            : 'border-blue-100'
+                        }`}
                       >
                         <div className="flex items-center gap-3.5 min-w-0">
-                          {contactPhotos[cleanUname] ? (
-                            <img
-                              src={contactPhotos[cleanUname]}
-                              alt={contact.name}
-                              referrerPolicy="no-referrer"
-                              className="w-12 h-12 rounded-full object-cover shrink-0 border border-blue-100"
-                            />
-                          ) : (
-                            <div
-                              className={`w-12 h-12 rounded-full ${contact.avatarColor} text-white font-bold text-xl flex items-center justify-center shrink-0`}
-                            >
-                              {contact.initial}
-                            </div>
-                          )}
+                          <div className="relative shrink-0">
+                            {contactPhotos[cleanUname] ? (
+                              <img
+                                src={contactPhotos[cleanUname]}
+                                alt={contact.name}
+                                referrerPolicy="no-referrer"
+                                className="w-12 h-12 rounded-full object-cover border border-blue-100"
+                              />
+                            ) : (
+                              <div
+                                className={`w-12 h-12 rounded-full ${contact.avatarColor} text-white font-bold text-xl flex items-center justify-center`}
+                              >
+                                {contact.initial}
+                              </div>
+                            )}
+                            {isUsernameOnline(cleanUname) && (
+                              <span
+                                title="Online"
+                                className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-[#22C55E] border-2 border-white"
+                              />
+                            )}
+                          </div>
                           <div className="min-w-0">
-                            <div className="text-base font-bold text-[#111827] truncate">
-                              {contact.name}
+                            <div className="flex items-center gap-2 min-w-0">
+                              <div className="text-base font-bold text-[#111827] truncate">
+                                {contact.name}
+                              </div>
+                              {hasUnread && (
+                                <span
+                                  title="New message"
+                                  className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse shrink-0"
+                                />
+                              )}
                             </div>
                             <div className="text-xs font-mono font-semibold text-[#0066FF] truncate">
                               {formatUsername(contact.username)}
                             </div>
-                            <div className="text-xs text-[#64748B] truncate mt-0.5">
+                            <div
+                              className={`text-xs truncate mt-0.5 ${
+                                hasUnread
+                                  ? 'font-bold text-[#111827]'
+                                  : 'text-[#64748B]'
+                              }`}
+                            >
                               {previewText}
                             </div>
                           </div>
@@ -5836,12 +6264,25 @@ function LetsTalkAppContent() {
 
                         <div className="flex flex-col items-end gap-1 shrink-0">
                           {previewTime && (
-                            <span className="text-[11px] font-semibold text-[#64748B]">
+                            <span
+                              className={`text-[11px] font-semibold ${
+                                hasUnread ? 'text-emerald-600' : 'text-[#64748B]'
+                              }`}
+                            >
                               {previewTime}
                             </span>
                           )}
-                          <span className="w-9 h-9 rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
+                          <span
+                            className={`relative w-9 h-9 rounded-full flex items-center justify-center ${
+                              hasUnread
+                                ? 'bg-emerald-500 text-white'
+                                : 'bg-[#EBF3FF] text-[#0066FF]'
+                            }`}
+                          >
                             <MessageSquare className="w-4 h-4" />
+                            {hasUnread && (
+                              <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 border-2 border-white animate-pulse" />
+                            )}
                           </span>
                         </div>
                       </button>
@@ -5897,20 +6338,30 @@ function LetsTalkAppContent() {
                             <ArrowLeft className="w-6 h-6" strokeWidth={2} />
                           </button>
 
-                          {activePhotoUrl ? (
-                            <img
-                              src={activePhotoUrl}
-                              alt={activeChatContact.name}
-                              referrerPolicy="no-referrer"
-                              className="w-10 h-10 rounded-full object-cover shrink-0 border border-blue-100"
-                            />
-                          ) : (
-                            <div
-                              className={`w-10 h-10 rounded-full ${activeChatContact.avatarColor} text-white font-bold text-base flex items-center justify-center shrink-0 overflow-hidden`}
-                            >
-                              {activeChatContact.initial}
-                            </div>
-                          )}
+                          <div className="relative shrink-0">
+                            {activePhotoUrl ? (
+                              <img
+                                src={activePhotoUrl}
+                                alt={activeChatContact.name}
+                                referrerPolicy="no-referrer"
+                                className="w-10 h-10 rounded-full object-cover border border-blue-100"
+                              />
+                            ) : (
+                              <div
+                                className={`w-10 h-10 rounded-full ${activeChatContact.avatarColor} text-white font-bold text-base flex items-center justify-center overflow-hidden`}
+                              >
+                                {activeChatContact.initial}
+                              </div>
+                            )}
+                            {isUsernameOnline(activeCleanUname) && (
+                              <span
+                                title="Online"
+                                className={`absolute bottom-0 right-0 w-3 h-3 rounded-full bg-[#22C55E] border-2 ${
+                                  isVanishMode ? 'border-[#0F172A]' : 'border-white'
+                                }`}
+                              />
+                            )}
+                          </div>
 
                           <div className="min-w-0">
                             <div
@@ -5928,13 +6379,17 @@ function LetsTalkAppContent() {
                                     Vanish Mode • Auto-deletes on exit
                                   </span>
                                 </>
-                              ) : (
+                              ) : isUsernameOnline(activeCleanUname) ? (
                                 <>
-                                  <span className="w-2 h-2 rounded-full bg-[#10B981] shrink-0" />
+                                  <span className="w-2 h-2 rounded-full bg-[#22C55E] shrink-0" />
                                   <span className="text-[13px] text-[#5F6368] truncate">
                                     Online • {formatUsername(activeChatContact.username)}
                                   </span>
                                 </>
+                              ) : (
+                                <span className="text-[13px] font-mono text-[#0066FF] truncate">
+                                  {formatUsername(activeChatContact.username)}
+                                </span>
                               )}
                             </div>
                           </div>
@@ -7408,27 +7863,35 @@ function LetsTalkAppContent() {
 
                 {/* Centered Profile Photo, Custom Renameable Name, and @username */}
                 <div className="flex flex-col items-center text-center pt-2">
-                  {detailPhotoUrl ? (
-                    <img
-                      src={detailPhotoUrl}
-                      alt={detailContact.name}
-                      referrerPolicy="no-referrer"
-                      onError={() => {
-                        setContactPhotos((prev) => {
-                          const next = { ...prev };
-                          delete next[detailCleanUname];
-                          return next;
-                        });
-                      }}
-                      className="w-24 h-24 rounded-full object-cover shadow-md border-4 border-white"
-                    />
-                  ) : (
-                    <div
-                      className={`w-24 h-24 rounded-full ${detailContact.avatarColor} text-white font-extrabold text-4xl flex items-center justify-center shadow-md border-4 border-white`}
-                    >
-                      {detailContact.initial}
-                    </div>
-                  )}
+                  <div className="relative inline-flex">
+                    {detailPhotoUrl ? (
+                      <img
+                        src={detailPhotoUrl}
+                        alt={detailContact.name}
+                        referrerPolicy="no-referrer"
+                        onError={() => {
+                          setContactPhotos((prev) => {
+                            const next = { ...prev };
+                            delete next[detailCleanUname];
+                            return next;
+                          });
+                        }}
+                        className="w-24 h-24 rounded-full object-cover shadow-md border-4 border-white"
+                      />
+                    ) : (
+                      <div
+                        className={`w-24 h-24 rounded-full ${detailContact.avatarColor} text-white font-extrabold text-4xl flex items-center justify-center shadow-md border-4 border-white`}
+                      >
+                        {detailContact.initial}
+                      </div>
+                    )}
+                    {isUsernameOnline(detailCleanUname) && (
+                      <span
+                        title="Online"
+                        className="absolute bottom-1 right-1 w-5 h-5 rounded-full bg-[#22C55E] border-[3px] border-white shadow-xs"
+                      />
+                    )}
+                  </div>
 
                   {/* Custom Name Row with Edit Pencil strictly next to Name */}
                   {isEditingContactName ? (
@@ -8042,7 +8505,12 @@ function LetsTalkAppContent() {
             activeScreen === 'main' && activeTab === 'chat' ? 'text-[#0066FF]' : 'text-[#526074]'
           }`}
         >
-          <MessageSquare className="w-5 h-5" />
+          <div className="relative">
+            <MessageSquare className="w-5 h-5" />
+            {unreadChatCount > 0 && (
+              <span className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+            )}
+          </div>
           <span className="text-[11px] font-semibold mt-0.5">Chat</span>
           {activeScreen === 'main' && activeTab === 'chat' && (
             <span className="absolute bottom-0 left-3 right-3 h-[3px] rounded-full bg-[#0066FF]" />

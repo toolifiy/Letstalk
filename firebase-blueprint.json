@@ -31,6 +31,15 @@
           "minLength": 0,
           "maxLength": 500
         },
+        "isOnline": {
+          "type": "boolean",
+          "description": "Optional live presence boolean indicating if the user is actively online."
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp of the user's most recent active presence heartbeat."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

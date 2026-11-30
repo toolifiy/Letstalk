@@ -227,28 +227,16 @@ function getDeviceNetworkProfile(): AdaptiveCallProfile {
   return 'hd';
 }
 
-// Mobile-Phone-Grade Hardware Voice Isolation & Background Noise Suppression constraints:
-// Activates W3C/Android hardware Voice Isolation + Chromium dual-stage Neural Noise Suppression (googNoiseSuppression2)
-// + 100Hz High-Pass Traffic/Wind Filter (googHighpassFilter) while keeping autoGainControl OFF so main voice volume NEVER drops.
+// Pure native Hardware AEC & Noise Suppression constraints:
+// Avoids forcing sampleRate/voiceIsolation/legacy goog* flags that break Android VOICE_COMMUNICATION
+// hardware Acoustic Echo Cancellation (which causes voice echo loopback & audio routing glitches).
 function buildVoiceIsolationAudioConstraints(enableNoiseCut: boolean): MediaTrackConstraints {
-  const base: MediaTrackConstraints & Record<string, unknown> = {
+  return {
     echoCancellation: true,
     noiseSuppression: enableNoiseCut,
     autoGainControl: false,
     channelCount: 1,
-    sampleRate: 48000,
-    voiceIsolation: enableNoiseCut,
-    googEchoCancellation: true,
-    googEchoCancellation2: true,
-    googDAEchoCancellation: true,
-    googNoiseSuppression: enableNoiseCut,
-    googNoiseSuppression2: enableNoiseCut,
-    googHighpassFilter: enableNoiseCut,
-    googTypingNoiseDetection: enableNoiseCut,
-    googAutoGainControl: false,
-    googAutoGainControl2: false,
   };
-  return base as MediaTrackConstraints;
 }
 
 // 3-Gear Opus SDP tuning (keeps voice natural & non-robotic at every tier):
@@ -284,29 +272,18 @@ function optimizeOpusSdp(sdp: string, profile: AdaptiveCallProfile = 'hd'): stri
 
     if (!opusPayloadType || audioSectionStart === -1) return sdp;
 
-    const isConstrained = profile !== 'hd';
-    const targetBitrate = profile === 'ultralow' ? '10000' : profile === 'lowdata' ? '16000' : '40000';
+    const targetBitrate = profile === 'ultralow' ? '16000' : profile === 'lowdata' ? '24000' : '40000';
 
-    const desiredParams: Record<string, string> = isConstrained
-      ? {
-          minptime: '20',
-          useinbandfec: '1',
-          maxaveragebitrate: targetBitrate,
-          maxplaybackrate: '48000',
-          stereo: '0',
-          'sprop-stereo': '0',
-          dtx: '1',
-          usedtx: '1',
-        }
-      : {
-          minptime: '20',
-          useinbandfec: '1',
-          maxaveragebitrate: targetBitrate,
-          maxplaybackrate: '48000',
-          stereo: '0',
-          'sprop-stereo': '0',
-          dtx: '0',
-        };
+    // Always keep dtx=0 so continuous smooth RTP audio keeps mobile Hardware AEC & NetEQ in sync
+    const desiredParams: Record<string, string> = {
+      minptime: '20',
+      useinbandfec: '1',
+      maxaveragebitrate: targetBitrate,
+      maxplaybackrate: '48000',
+      stereo: '0',
+      'sprop-stereo': '0',
+      dtx: '0',
+    };
 
     const fmtpPrefix = `a=fmtp:${opusPayloadType} `;
     const fmtpIndex = lines.findIndex(
@@ -324,9 +301,7 @@ function optimizeOpusSdp(sdp: string, profile: AdaptiveCallProfile = 'hd'): stri
           paramMap.set(trimmed.slice(0, eqIdx).trim(), trimmed.slice(eqIdx + 1).trim());
         }
       });
-      if (!isConstrained) {
-        paramMap.delete('usedtx');
-      }
+      paramMap.delete('usedtx');
       Object.entries(desiredParams).forEach(([k, v]) => paramMap.set(k, v));
       const merged = Array.from(paramMap.entries())
         .map(([k, v]) => `${k}=${v}`)
@@ -351,19 +326,19 @@ function configureReceiverJitterBuffer(_receiver: RTCRtpReceiver | undefined) {
   // Intentionally left to native WebRTC NetEQ hardware clock
 }
 
-// Dynamically switch audio & video sender bitrates ONLY on gear transitions (HD <-> Low-Data <-> Ultra-Low)
+// Dynamically switch VIDEO sender bitrates on gear transitions (HD <-> Low-Data <-> Ultra-Low)
+// Never call setParameters() on the live AUDIO sender mid-call, because reconfiguring the mobile
+// Opus hardware encoder mid-speech causes 1s voice dropouts and resets the hardware AEC delay lock.
 async function applyAdaptiveCallProfile(
   pc: RTCPeerConnection,
   profile: AdaptiveCallProfile
 ) {
-  // 10kbps floor keeps Opus speech clear and natural (never robotic/alien) while using only ~1.25 KB/s
-  const audioMaxBitrate = profile === 'ultralow' ? 10000 : profile === 'lowdata' ? 16000 : 40000;
   const videoMaxBitrate = profile === 'ultralow' ? 35000 : profile === 'lowdata' ? 95000 : 450000;
   const videoMaxFramerate = profile === 'ultralow' ? 6 : profile === 'lowdata' ? 12 : 24;
   const videoScaleDown = profile === 'ultralow' ? 4 : profile === 'lowdata' ? 2 : 1;
 
   for (const sender of pc.getSenders()) {
-    if (!sender.track) continue;
+    if (!sender.track || sender.track.kind !== 'video') continue;
     try {
       const params = sender.getParameters();
       if (!params.encodings || params.encodings.length === 0) {
@@ -374,39 +349,22 @@ async function applyAdaptiveCallProfile(
         networkPriority?: 'very-low' | 'low' | 'medium' | 'high';
       };
 
-      if (sender.track.kind === 'audio') {
-        enc.maxBitrate = audioMaxBitrate;
-        enc.priority = 'high';
-        enc.networkPriority = 'high';
-        try {
-          await sender.setParameters(params);
-        } catch {
-          // Fallback without optional priority fields for Safari/older mobile browsers
-          const fallbackParams = sender.getParameters();
-          if (!fallbackParams.encodings || fallbackParams.encodings.length === 0) {
-            fallbackParams.encodings = [{}];
-          }
-          fallbackParams.encodings[0].maxBitrate = audioMaxBitrate;
-          await sender.setParameters(fallbackParams);
+      enc.maxBitrate = videoMaxBitrate;
+      enc.maxFramerate = videoMaxFramerate;
+      enc.scaleResolutionDownBy = videoScaleDown;
+      enc.priority = profile === 'ultralow' ? 'very-low' : profile === 'lowdata' ? 'low' : 'medium';
+      enc.networkPriority = profile === 'ultralow' ? 'very-low' : 'low';
+      try {
+        await sender.setParameters(params);
+      } catch {
+        const fallbackParams = sender.getParameters();
+        if (!fallbackParams.encodings || fallbackParams.encodings.length === 0) {
+          fallbackParams.encodings = [{}];
         }
-      } else if (sender.track.kind === 'video') {
-        enc.maxBitrate = videoMaxBitrate;
-        enc.maxFramerate = videoMaxFramerate;
-        enc.scaleResolutionDownBy = videoScaleDown;
-        enc.priority = profile === 'ultralow' ? 'very-low' : profile === 'lowdata' ? 'low' : 'medium';
-        enc.networkPriority = profile === 'ultralow' ? 'very-low' : 'low';
-        try {
-          await sender.setParameters(params);
-        } catch {
-          const fallbackParams = sender.getParameters();
-          if (!fallbackParams.encodings || fallbackParams.encodings.length === 0) {
-            fallbackParams.encodings = [{}];
-          }
-          fallbackParams.encodings[0].maxBitrate = videoMaxBitrate;
-          fallbackParams.encodings[0].maxFramerate = videoMaxFramerate;
-          fallbackParams.encodings[0].scaleResolutionDownBy = videoScaleDown;
-          await sender.setParameters(fallbackParams);
-        }
+        fallbackParams.encodings[0].maxBitrate = videoMaxBitrate;
+        fallbackParams.encodings[0].maxFramerate = videoMaxFramerate;
+        fallbackParams.encodings[0].scaleResolutionDownBy = videoScaleDown;
+        await sender.setParameters(fallbackParams);
       }
     } catch {
       // Ignore if peer connection is closed or browser rejects optional sender parameters
@@ -437,29 +395,26 @@ function attachAdaptiveNetworkMonitor(
     if (stopped || isPeerClosed()) return;
     if (!forceApply && nextProfile === activeProfile) return;
     activeProfile = nextProfile;
-    void applyAdaptiveCallProfile(pc, nextProfile);
+    if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+      void applyAdaptiveCallProfile(pc, nextProfile);
+    }
     onProfileChange?.(nextProfile);
   };
 
-  // Apply initial profile immediately
+  // Report initial profile to UI without calling setParameters before ICE/SDP connects
   onProfileChange?.(activeProfile);
-  void applyAdaptiveCallProfile(pc, activeProfile);
 
   const evaluateStats = async () => {
     if (stopped || isPeerClosed()) return;
 
-    const deviceTier = getDeviceNetworkProfile();
-    if (deviceTier === 'ultralow' || pc.iceConnectionState === 'disconnected') {
-      cleanStreak = 0;
-      shiftProfile('ultralow');
+    if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') {
       return;
     }
 
-    if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') {
-      if (deviceTier === 'lowdata' && activeProfile === 'hd') {
-        cleanStreak = 0;
-        shiftProfile('lowdata');
-      }
+    const deviceTier = getDeviceNetworkProfile();
+    if (deviceTier === 'ultralow') {
+      cleanStreak = 0;
+      shiftProfile('ultralow');
       return;
     }
 
@@ -533,35 +488,41 @@ function attachAdaptiveNetworkMonitor(
       prevRemoteSent = outboundSent;
       hasBaseline = true;
 
+      const hasActiveVideoSender = pc
+        .getSenders()
+        .some((s) => s.track && s.track.kind === 'video' && s.track.readyState === 'live');
+
       const worstLoss = Math.max(deltaInboundLossRate, deltaRemoteLossRate);
       const worstJitter = Math.max(inboundJitter, remoteJitter);
       const worstRtt = Math.max(pairRtt, remoteRtt);
 
+      // Only evaluate availableOutgoingBitrate when video is active; audio-only calls naturally report
+      // low BWE (~30-45kbps) which previously caused false Severe downgrades & mid-call audio glitches.
       const isSevere =
-        worstLoss > 0.1 ||
-        worstJitter > 0.11 ||
-        worstRtt > 0.58 ||
-        (availableOutgoingBitrate > 0 && availableOutgoingBitrate < 45000);
+        worstLoss > 0.12 ||
+        worstJitter > 0.14 ||
+        worstRtt > 0.65 ||
+        (hasActiveVideoSender && availableOutgoingBitrate > 0 && availableOutgoingBitrate < 45000);
 
       const isModerate =
         deviceTier === 'lowdata' ||
-        worstLoss > 0.04 ||
-        worstJitter > 0.06 ||
-        worstRtt > 0.35 ||
-        (availableOutgoingBitrate > 0 && availableOutgoingBitrate < 120000);
+        worstLoss > 0.05 ||
+        worstJitter > 0.08 ||
+        worstRtt > 0.4 ||
+        (hasActiveVideoSender && availableOutgoingBitrate > 0 && availableOutgoingBitrate < 120000);
 
       const canRecoverToLowData =
         worstLoss < 0.045 &&
         worstJitter < 0.065 &&
         (worstRtt === 0 || worstRtt < 0.38) &&
-        (availableOutgoingBitrate === 0 || availableOutgoingBitrate > 80000);
+        (!hasActiveVideoSender || availableOutgoingBitrate === 0 || availableOutgoingBitrate > 80000);
 
       const canRecoverToHd =
         deviceTier === 'hd' &&
         worstLoss < 0.015 &&
         worstJitter < 0.03 &&
-        (worstRtt === 0 || worstRtt < 0.22) &&
-        (availableOutgoingBitrate === 0 || availableOutgoingBitrate > 220000);
+        (worstRtt === 0 || worstRtt < 0.25) &&
+        (!hasActiveVideoSender || availableOutgoingBitrate === 0 || availableOutgoingBitrate > 220000);
 
       if (isSevere) {
         cleanStreak = 0;
@@ -1327,6 +1288,8 @@ function LetsTalkAppContent() {
   // In-call UI & WebRTC hardware toggles
   const [isMuted, setIsMuted] = useState(false);
   const [isSpeakerOn, setIsSpeakerOn] = useState(true);
+  const isSpeakerOnRef = useRef<boolean>(isSpeakerOn);
+  isSpeakerOnRef.current = isSpeakerOn;
   const [isLoudBoost, setIsLoudBoost] = useState(false);
   const [isNoiseCut, setIsNoiseCut] = useState(true);
   const [isCameraOff, setIsCameraOff] = useState(false);
@@ -1380,6 +1343,7 @@ function LetsTalkAppContent() {
   const remoteGainNodeRef = useRef<GainNode | null>(null);
   const boostedStreamRef = useRef<MediaStream | null>(null);
   const isCallDocReadyRef = useRef<boolean>(false);
+  const isRemoteDescSetRef = useRef<boolean>(false);
   const outgoingIceQueueRef = useRef<
     Array<{ candidate: string; sdpMid: string; sdpMLineIndex: number }>
   >([]);
@@ -2328,6 +2292,7 @@ function LetsTalkAppContent() {
     setMediaNotice(null);
     setAdaptiveCallProfile('hd');
     isCallDocReadyRef.current = false;
+    isRemoteDescSetRef.current = false;
     outgoingIceQueueRef.current = [];
     pendingRemoteCandidatesRef.current = [];
   };
@@ -2352,11 +2317,9 @@ function LetsTalkAppContent() {
         remoteAudioRef.current.srcObject = remoteStreamRef.current;
       }
       remoteAudioRef.current.volume = 1.0;
-      const boostChainActive =
-        isLoudBoost &&
-        Boolean(remoteGainNodeRef.current) &&
-        audioCtxRef.current?.state === 'running';
-      remoteAudioRef.current.muted = !isSpeakerOn || boostChainActive;
+      // Always keep native remoteAudioRef unmuted when speaker is ON so Android's hardware
+      // VOICE_COMMUNICATION Acoustic Echo Canceller (AEC) never loses its loudspeaker reference signal.
+      remoteAudioRef.current.muted = !isSpeakerOn;
       remoteAudioRef.current.play().catch(() => {});
     }
   }, [activeScreen, hasLocalVideoStream, hasRemoteVideoStream, isSpeakerOn, isLoudBoost, callStatus]);
@@ -2414,7 +2377,7 @@ function LetsTalkAppContent() {
 
         const source = ctx.createMediaStreamSource(remoteMedia);
         const gainNode = ctx.createGain();
-        gainNode.gain.value = isSpeakerOn ? 1.45 : 0;
+        gainNode.gain.value = isSpeakerOn ? 0.55 : 0;
 
         // Post-gain brickwall safety limiter keeps peaks below -1 dBFS so audio NEVER clips or tears
         const limiter = ctx.createDynamicsCompressor();
@@ -2434,15 +2397,15 @@ function LetsTalkAppContent() {
         boostedStreamRef.current = remoteMedia;
       }
 
-      const targetGain = isSpeakerOn ? 1.45 : 0;
+      const targetGain = isSpeakerOn ? 0.55 : 0;
       ctx
         .resume()
         .then(() => {
           if (ctx.state === 'running' && remoteGainNodeRef.current) {
             remoteGainNodeRef.current.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.04);
-            if (remoteAudioRef.current) {
-              remoteAudioRef.current.muted = true;
-            }
+          }
+          if (remoteAudioRef.current) {
+            remoteAudioRef.current.muted = !isSpeakerOn;
           }
         })
         .catch(() => {
@@ -2589,8 +2552,9 @@ function LetsTalkAppContent() {
       audio.volume = 0;
       audio.pause();
       audio.currentTime = 0;
+      // Avoid calling audio.load() synchronously right before getUserMedia() so Android releases
+      // STREAM_MUSIC audio focus instantaneously without delaying VOICE_COMMUNICATION call audio.
       audio.removeAttribute('src');
-      audio.load();
     } catch {
       // Ignore audio cleanup errors
     }
@@ -2617,45 +2581,6 @@ function LetsTalkAppContent() {
     stopIncomingRingtone();
     stopOutgoingDialTone();
     stopRingtonePreview();
-  };
-
-  const playSoftOutgoingRingback = () => {
-    if (
-      (activeScreenRef.current !== 'audio-call' && activeScreenRef.current !== 'video-call') ||
-      callStatusRef.current !== 'ringing'
-    ) {
-      stopOutgoingDialTone();
-      return;
-    }
-    try {
-      const AudioContextClass =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioContextClass) return;
-      if (!audioCtxRef.current) {
-        audioCtxRef.current = new AudioContextClass();
-      }
-      const ctx = audioCtxRef.current;
-      if (ctx.state === 'suspended') {
-        ctx.resume().catch(() => {});
-      }
-      const now = ctx.currentTime;
-      const duration = 0.42;
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(425, now);
-      gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(0.05, now + 0.03);
-      gain.gain.setValueAtTime(0.05, now + duration - 0.05);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now);
-      osc.stop(now + duration);
-    } catch {
-      // Ignore audio errors
-    }
   };
 
   // Stop any ringtone preview automatically when leaving Settings
@@ -2724,19 +2649,10 @@ function LetsTalkAppContent() {
     };
   }, [activeScreen, selectedRingtoneId]);
 
-  // Soft Outgoing Ringback Tone strictly while caller is waiting for pickup (stops immediately on connect)
+  // Keep Web AudioContext completely silent/suspended during active & dialing calls
+  // so Android AudioManager stays locked in pure VOICE_COMMUNICATION mode with Hardware AEC.
   useEffect(() => {
     stopOutgoingDialTone();
-    if (
-      (activeScreen === 'audio-call' || activeScreen === 'video-call') &&
-      callStatus === 'ringing' &&
-      activeCallId
-    ) {
-      dialToneTimerRef.current = window.setInterval(() => {
-        playSoftOutgoingRingback();
-      }, 2600);
-      return () => stopOutgoingDialTone();
-    }
     return () => stopOutgoingDialTone();
   }, [activeScreen, callStatus, activeCallId]);
 
@@ -2998,6 +2914,9 @@ function LetsTalkAppContent() {
       const state = pc.iceConnectionState;
       if (state === 'connected' || state === 'completed') {
         stopAllCallTones();
+        if (audioCtxRef.current && audioCtxRef.current.state === 'running') {
+          audioCtxRef.current.suspend().catch(() => {});
+        }
         if (callStatusRef.current === 'ringing') {
           setCallStatus('connected');
         }
@@ -3006,27 +2925,14 @@ function LetsTalkAppContent() {
           iceRestartTimerRef.current = null;
         }
         setMediaNotice(null);
-      } else if (state === 'disconnected') {
-        setAdaptiveCallProfile('ultralow');
-        void applyAdaptiveCallProfile(pc, 'ultralow');
-        setMediaNotice('Weak network detected — stabilizing audio connection...');
-        if (!iceRestartTimerRef.current) {
-          iceRestartTimerRef.current = window.setTimeout(() => {
-            iceRestartTimerRef.current = null;
-            if (
-              peerConnectionRef.current === pc &&
-              (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')
-            ) {
-              try {
-                if (typeof pc.restartIce === 'function') {
-                  pc.restartIce();
-                }
-              } catch {
-                // Ignore restartIce error
-              }
-            }
-          }, 3500);
+        // Ensure remote audio sink resumes immediately once ICE media path opens
+        if (remoteAudioRef.current && remoteStreamRef.current) {
+          remoteAudioRef.current.volume = 1.0;
+          remoteAudioRef.current.muted = !isSpeakerOnRef.current;
+          remoteAudioRef.current.play().catch(() => {});
         }
+      } else if (state === 'disconnected') {
+        setMediaNotice('Weak network detected — reconnecting audio...');
       } else if (state === 'failed') {
         setMediaNotice(
           'Direct P2P connection blocked by mobile carrier NAT/firewall. Try switching Wi-Fi or reconnecting.'
@@ -3044,14 +2950,24 @@ function LetsTalkAppContent() {
         if (!remoteAudioMedia.getTracks().some((t) => t.id === event.track.id)) {
           remoteAudioMedia.addTrack(event.track);
         }
-        if (remoteAudioRef.current) {
+        const attachAndPlayRemoteAudio = () => {
+          if (!remoteAudioRef.current) return;
           if (remoteAudioRef.current.srcObject !== remoteAudioMedia) {
             remoteAudioRef.current.srcObject = remoteAudioMedia;
           }
           remoteAudioRef.current.volume = 1.0;
-          remoteAudioRef.current.muted = !isSpeakerOn;
+          remoteAudioRef.current.muted = !isSpeakerOnRef.current;
           remoteAudioRef.current.play().catch(() => {});
-        }
+        };
+        attachAndPlayRemoteAudio();
+        // Re-trigger playback the millisecond first real RTP voice packet unmutes the track
+        event.track.onunmute = () => {
+          stopAllCallTones();
+          if (audioCtxRef.current && audioCtxRef.current.state === 'running') {
+            audioCtxRef.current.suspend().catch(() => {});
+          }
+          attachAndPlayRemoteAudio();
+        };
       } else if (event.track.kind === 'video') {
         if (!remoteVideoMedia.getTracks().some((t) => t.id === event.track.id)) {
           remoteVideoMedia.addTrack(event.track);
@@ -3090,8 +3006,11 @@ function LetsTalkAppContent() {
 
   // Start an outgoing Audio or Video Call (100% real P2P WebRTC signaling via Firestore — NO fake auto-pickup!)
   const initiateWebRTCCall = async (target: ContactItem, mode: 'audio' | 'video') => {
+    stopAllCallTones();
+    if (audioCtxRef.current && audioCtxRef.current.state === 'running') {
+      audioCtxRef.current.suspend().catch(() => {});
+    }
     cleanupCallResources();
-    playTapSound(697, 1336);
     setSelectedContact(target);
     recordCallHistoryEntry(target, mode);
     setCallStatus('ringing');
@@ -3205,11 +3124,15 @@ function LetsTalkAppContent() {
           const data = snap.data();
           if (data.status === 'connected') {
             stopAllCallTones();
-            if (data.answerSdp && pc.signalingState !== 'stable') {
+            if (audioCtxRef.current && audioCtxRef.current.state === 'running') {
+              audioCtxRef.current.suspend().catch(() => {});
+            }
+            if (data.answerSdp && !isRemoteDescSetRef.current && pc.signalingState !== 'stable') {
               try {
                 await pc.setRemoteDescription(
                   new RTCSessionDescription({ type: 'answer', sdp: data.answerSdp })
                 );
+                isRemoteDescSetRef.current = true;
                 await flushPendingRemoteCandidates(pc);
               } catch {
                 // Ignore duplicate remote description
@@ -3218,6 +3141,9 @@ function LetsTalkAppContent() {
             if (callStatusRef.current !== 'connected') {
               setCallSeconds(0);
               setCallStatus('connected');
+            }
+            if (remoteAudioRef.current && remoteAudioRef.current.paused) {
+              remoteAudioRef.current.play().catch(() => {});
             }
           } else if (data.status === 'ended' || data.status === 'declined') {
             cleanupCallResources();
@@ -3245,7 +3171,7 @@ function LetsTalkAppContent() {
                 sdpMid: cData.sdpMid || null,
                 sdpMLineIndex: cData.sdpMLineIndex ?? 0,
               };
-              if (pc.remoteDescription && pc.remoteDescription.type) {
+              if (isRemoteDescSetRef.current && pc.remoteDescription && pc.remoteDescription.type) {
                 pc.addIceCandidate(new RTCIceCandidate(candInit)).catch(() => {});
               } else {
                 pendingRemoteCandidatesRef.current.push(candInit);
@@ -3282,6 +3208,11 @@ function LetsTalkAppContent() {
     setCallSeconds(0);
     setActiveScreen(payload.callType === 'video' ? 'video-call' : 'audio-call');
 
+    isCallDocReadyRef.current = true;
+    isRemoteDescSetRef.current = false;
+    outgoingIceQueueRef.current = [];
+    pendingRemoteCandidatesRef.current = [];
+
     // Listen for call termination by caller immediately (even during mic permission prompt)
     callDocUnsubRef.current = onSnapshot(doc(db, 'calls', payload.callId), (snap) => {
       if (!snap.exists()) return;
@@ -3292,20 +3223,7 @@ function LetsTalkAppContent() {
       }
     });
 
-    const localStream = await acquireMediaStream(payload.callType);
-    isCallDocReadyRef.current = true;
-    outgoingIceQueueRef.current = [];
-    pendingRemoteCandidatesRef.current = [];
-
-    const pc = createWebRTCPeerConnection(
-      payload.callId,
-      payload.callerUid,
-      payload.calleeUid,
-      localStream,
-      payload.callType
-    );
-
-    // Attach listener for Caller's ICE candidates immediately
+    // Subscribe to Caller's ICE candidates in parallel with mic acquisition so zero candidates wait!
     const candsQuery = query(
       collection(db, 'calls', payload.callId, 'candidates'),
       where('calleeUid', '==', firebaseUser.uid)
@@ -3320,8 +3238,14 @@ function LetsTalkAppContent() {
               sdpMid: cData.sdpMid || null,
               sdpMLineIndex: cData.sdpMLineIndex ?? 0,
             };
-            if (pc.remoteDescription && pc.remoteDescription.type) {
-              pc.addIceCandidate(new RTCIceCandidate(candInit)).catch(() => {});
+            const activePc = peerConnectionRef.current;
+            if (
+              isRemoteDescSetRef.current &&
+              activePc &&
+              activePc.remoteDescription &&
+              activePc.remoteDescription.type
+            ) {
+              activePc.addIceCandidate(new RTCIceCandidate(candInit)).catch(() => {});
             } else {
               pendingRemoteCandidatesRef.current.push(candInit);
             }
@@ -3330,10 +3254,21 @@ function LetsTalkAppContent() {
       });
     });
 
+    const localStream = await acquireMediaStream(payload.callType);
+
+    const pc = createWebRTCPeerConnection(
+      payload.callId,
+      payload.callerUid,
+      payload.calleeUid,
+      localStream,
+      payload.callType
+    );
+
     try {
       await pc.setRemoteDescription(
         new RTCSessionDescription({ type: 'offer', sdp: payload.offerSdp })
       );
+      isRemoteDescSetRef.current = true;
       await flushPendingRemoteCandidates(pc);
 
       const answer = await pc.createAnswer();

@@ -3351,9 +3351,10 @@ function LetsTalkAppContent() {
 
   endActiveCallRef.current = endActiveCall;
 
-  // Lock viewport scroll & support hardware Back button cleanly during full-screen Video Call
+  // Lock viewport scroll & support hardware Back button cleanly during full-screen Audio / Video Call:
+  // Pressing mobile Back button hides the call screen and returns to the normal website while keeping the call active!
   useEffect(() => {
-    if (activeScreen !== 'video-call') return;
+    if (activeScreen !== 'video-call' && activeScreen !== 'audio-call') return;
 
     const prevHtmlOverflow = document.documentElement.style.overflow;
     const prevBodyOverflow = document.body.style.overflow;
@@ -3363,12 +3364,14 @@ function LetsTalkAppContent() {
     document.documentElement.style.overflow = 'hidden';
     document.body.style.overflow = 'hidden';
     document.body.style.overscrollBehavior = 'none';
-    document.body.style.touchAction = 'none';
+    if (activeScreen === 'video-call') {
+      document.body.style.touchAction = 'none';
+    }
 
     let pushedHistory = false;
     let exitedViaBack = false;
     try {
-      window.history.pushState({ letstalkVideoCall: true }, '');
+      window.history.pushState({ letstalkCallOverlay: activeScreen }, '');
       pushedHistory = true;
     } catch {
       // Ignore history restrictions in sandboxed iframes
@@ -3376,7 +3379,8 @@ function LetsTalkAppContent() {
 
     const handlePopState = () => {
       exitedViaBack = true;
-      endActiveCallRef.current();
+      setShowAudioCallMoreMenu(false);
+      setActiveScreen('main');
     };
     window.addEventListener('popstate', handlePopState);
 
@@ -3387,7 +3391,7 @@ function LetsTalkAppContent() {
       document.body.style.overscrollBehavior = prevBodyOverscroll;
       document.body.style.touchAction = prevBodyTouchAction;
 
-      if (pushedHistory && !exitedViaBack && window.history.state?.letstalkVideoCall) {
+      if (pushedHistory && !exitedViaBack && window.history.state?.letstalkCallOverlay) {
         try {
           window.history.back();
         } catch {
@@ -7925,9 +7929,9 @@ function LetsTalkAppContent() {
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 transition={{ duration: 0.18 }}
-                className="fixed inset-x-0 top-0 bottom-16 md:bottom-0 z-[35] bg-white overflow-y-auto overflow-x-hidden select-none flex flex-col justify-between"
+                className="fixed inset-0 z-[60] h-[100dvh] w-screen bg-white overflow-y-auto overflow-x-hidden select-none flex flex-col justify-between"
               >
-                {/* Full-Screen Soft Multi-Layered Silk Wave Backdrop */}
+                {/* Full-Screen Soft Multi-Layered Silk Wave Backdrop (No thin dark blue lines) */}
                 <svg
                   viewBox="0 0 430 900"
                   fill="none"
@@ -7961,20 +7965,8 @@ function LetsTalkAppContent() {
                     fill="url(#fullCallTopRibbon)"
                   />
                   <path
-                    d="M304 0 C244 100 116 156 0 268"
-                    stroke="#6EB0FF"
-                    strokeOpacity="0.62"
-                    strokeWidth="1.8"
-                  />
-                  <path
                     d="M430 270 C382 392 314 478 222 552 C312 544 376 496 430 432 Z"
                     fill="url(#fullCallRightWave)"
-                  />
-                  <path
-                    d="M430 325 C360 468 254 532 114 576"
-                    stroke="#7EB9FF"
-                    strokeOpacity="0.52"
-                    strokeWidth="1.8"
                   />
                   <path
                     d="M430 795 C352 835 285 865 218 900 H430 Z"
@@ -7983,26 +7975,26 @@ function LetsTalkAppContent() {
                 </svg>
 
                 {/* Inner Full-Screen Container */}
-                <div className="relative z-10 w-full max-w-md mx-auto flex-1 flex flex-col justify-between px-4 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))] pb-6">
-                  {/* Top Bar:
-                      Left Cluster: [Status / Mode Pill] + [Dialing... / Timer Pill right next to it]
-                      Right Side:   [Live Network Speed Indicator where timer used to be] */}
-                  <div className="flex items-center justify-between gap-2 pt-1">
-                    <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-wrap">
+                <div className="relative z-10 w-full max-w-md mx-auto flex-1 flex flex-col justify-between px-3.5 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+                  {/* Top Bar: Strictly 1 horizontal line (`flex-nowrap items-center`) with identical 34px pill height (`h-[34px]`)
+                      Left Cluster: [1. P2P / HD Voice / Low-Data Mode Pill] + [2. Network Speed Indicator right beside it]
+                      Right Side:   [3. Dialing... / Timer Pill] */}
+                  <div className="flex items-center justify-between gap-1.5 pt-1 flex-nowrap">
+                    <div className="flex items-center gap-1.5 min-w-0 flex-nowrap">
                       {/* 1. P2P / HD Voice / Low-Data / Ultra-Low Data Pill */}
                       <div
-                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border shadow-[0_3px_10px_rgba(5,150,71,0.12)] transition-colors ${
+                        className={`h-[34px] inline-flex items-center gap-1.5 px-2.5 sm:px-3 rounded-full border shadow-[0_3px_10px_rgba(5,150,71,0.12)] transition-colors shrink-0 ${
                           callStatus === 'failed'
                             ? 'bg-rose-50/95 border-rose-300 text-rose-700'
                             : 'bg-gradient-to-r from-[#D2FBE1] via-[#E4FCEE] to-[#D2FBE1] border-[#6EE09B] text-[#058743]'
                         }`}
                       >
                         {callStatus === 'failed' ? (
-                          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                          <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
                         ) : (
                           <svg
                             viewBox="0 0 24 24"
-                            className="w-4 h-4 shrink-0 drop-shadow-xs"
+                            className="w-3.5 h-3.5 shrink-0 drop-shadow-xs"
                             fill="none"
                             aria-hidden="true"
                           >
@@ -8019,7 +8011,7 @@ function LetsTalkAppContent() {
                             />
                           </svg>
                         )}
-                        <span className="text-[12px] sm:text-[13px] font-extrabold tracking-tight whitespace-nowrap">
+                        <span className="text-[11.5px] sm:text-[13px] leading-none font-extrabold tracking-tight whitespace-nowrap">
                           {callStatus === 'connected'
                             ? adaptiveCallProfile === 'ultralow'
                               ? 'Connected • Ultra-Low Data'
@@ -8032,46 +8024,46 @@ function LetsTalkAppContent() {
                         </span>
                       </div>
 
-                      {/* 2. Dialing... / Timer Pill positioned directly beside the P2P/HD badge */}
-                      <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#F2F8FF]/95 border border-[#84B9FF] shadow-[0_3px_10px_rgba(0,102,255,0.1)] text-[#092152] shrink-0">
-                        <svg
-                          viewBox="0 0 24 24"
-                          className="w-3.5 h-3.5 text-[#0D3175] shrink-0"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2.2"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <line x1="10" y1="2" x2="14" y2="2" />
-                          <line x1="12" y1="2" x2="12" y2="5" />
-                          <line x1="18.5" y1="6" x2="20" y2="4.5" />
-                          <circle cx="12" cy="13.5" r="7.5" />
-                          <polyline points="12 9.5 12 13.5 14.5 13.5" />
-                        </svg>
-                        <span className="font-mono tabular-nums text-[12px] sm:text-[13px] font-extrabold tracking-tight whitespace-nowrap">
-                          {callStatus === 'connected'
-                            ? formatCallDuration(callSeconds)
-                            : callStatus === 'failed'
-                            ? 'Failed'
-                            : 'Dialing...'}
+                      {/* 2. Live Network Speed Indicator (Fast / Good / Slow) directly beside P2P/HD Pill */}
+                      <div
+                        aria-label={`Network status: ${networkBarConfig.label}`}
+                        className="h-[34px] inline-flex items-center gap-1.5 px-2.5 sm:px-3 rounded-full bg-white/95 border border-blue-200/90 shadow-xs shrink-0 select-none pointer-events-none"
+                      >
+                        <DynamicSignalBarsIcon quality={networkQuality} />
+                        <span className={`text-[11.5px] sm:text-xs leading-none font-extrabold tracking-tight whitespace-nowrap ${networkBarConfig.textClass}`}>
+                          {networkQuality === 'excellent'
+                            ? 'Fast'
+                            : networkQuality === 'medium'
+                            ? 'Good'
+                            : 'Slow'}
                         </span>
                       </div>
                     </div>
 
-                    {/* 3. Right Side: Live Network Speed Indicator (Fast / Good / Slow) */}
-                    <div
-                      aria-label={`Network status: ${networkBarConfig.label}`}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/90 border border-blue-200/90 shadow-xs shrink-0 select-none pointer-events-none"
-                    >
-                      <DynamicSignalBarsIcon quality={networkQuality} />
-                      <span className={`text-xs font-extrabold tracking-tight ${networkBarConfig.textClass}`}>
-                        {networkQuality === 'excellent'
-                          ? 'Fast'
-                          : networkQuality === 'medium'
-                          ? 'Good'
-                          : 'Slow'}
+                    {/* 3. Right Side: Dialing... / Timer Pill aligned on the exact same horizontal center line */}
+                    <div className="h-[34px] inline-flex items-center gap-1.5 px-2.5 sm:px-3 rounded-full bg-[#F2F8FF]/95 border border-[#84B9FF] shadow-[0_3px_10px_rgba(0,102,255,0.1)] text-[#092152] shrink-0">
+                      <svg
+                        viewBox="0 0 24 24"
+                        className="w-3.5 h-3.5 text-[#0D3175] shrink-0"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <line x1="10" y1="2" x2="14" y2="2" />
+                        <line x1="12" y1="2" x2="12" y2="5" />
+                        <line x1="18.5" y1="6" x2="20" y2="4.5" />
+                        <circle cx="12" cy="13.5" r="7.5" />
+                        <polyline points="12 9.5 12 13.5 14.5 13.5" />
+                      </svg>
+                      <span className="font-mono tabular-nums text-[11.5px] sm:text-[13px] leading-none font-extrabold tracking-tight whitespace-nowrap">
+                        {callStatus === 'connected'
+                          ? formatCallDuration(callSeconds)
+                          : callStatus === 'failed'
+                          ? 'Failed'
+                          : 'Dialing...'}
                       </span>
                     </div>
                   </div>

@@ -1255,6 +1255,7 @@ function LetsTalkAppContent() {
   const [copiedDetailUsername, setCopiedDetailUsername] = useState(false);
   const [copiedMyUsername, setCopiedMyUsername] = useState(false);
   const [contactPhotos, setContactPhotos] = useState<Record<string, string>>({});
+  const [contactDirectoryNames, setContactDirectoryNames] = useState<Record<string, string>>({});
   const [contactPresenceMap, setContactPresenceMap] = useState<
     Record<string, { isOnline: boolean; lastSeenMs: number }>
   >({});
@@ -1292,6 +1293,7 @@ function LetsTalkAppContent() {
   isSpeakerOnRef.current = isSpeakerOn;
   const [isLoudBoost, setIsLoudBoost] = useState(false);
   const [isNoiseCut, setIsNoiseCut] = useState(true);
+  const [showAudioCallMoreMenu, setShowAudioCallMoreMenu] = useState(false);
   const [isCameraOff, setIsCameraOff] = useState(false);
   const [cameraFacingMode, setCameraFacingMode] = useState<'user' | 'environment'>('user');
   const [pipCorner, setPipCorner] = useState<'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'>('bottom-right');
@@ -1312,6 +1314,7 @@ function LetsTalkAppContent() {
   const [callStatus, setCallStatus] = useState<'idle' | 'ringing' | 'connected' | 'failed'>('idle');
   const callStatusRef = useRef<'idle' | 'ringing' | 'connected' | 'failed'>(callStatus);
   callStatusRef.current = callStatus;
+  const [activeCallMode, setActiveCallMode] = useState<'audio' | 'video'>('audio');
   const [callSeconds, setCallSeconds] = useState(0);
   const [activeCallId, setActiveCallId] = useState<string | null>(null);
   const [incomingCallPayload, setIncomingCallPayload] = useState<IncomingCallPayload | null>(null);
@@ -1552,6 +1555,9 @@ function LetsTalkAppContent() {
       [
         ...contacts.map((c) => sanitizeUsername(c.username)),
         ...callHistory.map((h) => sanitizeUsername(h.username)),
+        ...Object.keys(chatThreads).map((u) => sanitizeUsername(u)),
+        ...Object.keys(chatRoomPreviews).map((u) => sanitizeUsername(u)),
+        ...Object.keys(unreadChatUsernames).map((u) => sanitizeUsername(u)),
         detailContactUsername ? sanitizeUsername(detailContactUsername) : '',
         activeChatContact ? sanitizeUsername(activeChatContact.username) : '',
         walkiePartner ? sanitizeUsername(walkiePartner.username) : '',
@@ -1570,7 +1576,7 @@ function LetsTalkAppContent() {
       }
     });
 
-    // Subscribe to newly tracked usernames for live photoUrl + isOnline + lastSeenAt
+    // Subscribe to newly tracked usernames for live photoUrl + displayName + isOnline + lastSeenAt
     trackedUsernames.forEach((uname) => {
       if (activeMap.has(uname)) return;
       const unsub = onSnapshot(
@@ -1587,6 +1593,12 @@ function LetsTalkAppContent() {
           const url = String(data?.photoUrl || '').trim();
           if (url) {
             setContactPhotos((prev) => (prev[uname] === url ? prev : { ...prev, [uname]: url }));
+          }
+          const dirName = String(data?.displayName || '').trim();
+          if (dirName) {
+            setContactDirectoryNames((prev) =>
+              prev[uname] === dirName ? prev : { ...prev, [uname]: dirName }
+            );
           }
           const isOnline = data?.isOnline === true;
           const lastSeenMs =
@@ -1605,6 +1617,9 @@ function LetsTalkAppContent() {
   }, [
     contacts,
     callHistory,
+    chatThreads,
+    chatRoomPreviews,
+    unreadChatUsernames,
     detailContactUsername,
     activeChatContact,
     walkiePartner,
@@ -2283,6 +2298,7 @@ function LetsTalkAppContent() {
     setHasLocalVideoStream(false);
     setHasRemoteVideoStream(false);
     setIsLoudBoost(false);
+    setShowAudioCallMoreMenu(false);
     setPipCorner('bottom-right');
     setPipDragOffset(null);
     pipDragRef.current = null;
@@ -2471,18 +2487,16 @@ function LetsTalkAppContent() {
   };
 
   // Live Call Timer: Strictly ONLY counts seconds after the other user answers (callStatus === 'connected')
+  // Continues counting even if the user navigates to Home/Contacts while the call is ongoing
   useEffect(() => {
-    if (
-      (activeScreen !== 'audio-call' && activeScreen !== 'video-call') ||
-      callStatus !== 'connected'
-    ) {
+    if (callStatus !== 'connected') {
       return;
     }
     const timer = window.setInterval(() => {
       setCallSeconds((prev) => prev + 1);
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [activeScreen, callStatus]);
+  }, [callStatus]);
 
   const stopRingtonePreview = () => {
     const previewAudio = ringtonePreviewAudioRef.current;
@@ -3012,6 +3026,7 @@ function LetsTalkAppContent() {
     }
     cleanupCallResources();
     setSelectedContact(target);
+    setActiveCallMode(mode);
     recordCallHistoryEntry(target, mode);
     setCallStatus('ringing');
     setCallSeconds(0);
@@ -3204,6 +3219,7 @@ function LetsTalkAppContent() {
     setIncomingCallPayload(null);
     cleanupCallResources();
     setActiveCallId(payload.callId);
+    setActiveCallMode(payload.callType === 'video' ? 'video' : 'audio');
     setCallStatus('connected');
     setCallSeconds(0);
     setActiveScreen(payload.callType === 'video' ? 'video-call' : 'audio-call');
@@ -3781,12 +3797,10 @@ function LetsTalkAppContent() {
           const data = d.data();
           const partner = sanitizeUsername(String(data.user2Username || ''));
           if (partner) {
-            if (data.lastMessageText) {
-              previews1[partner] = {
-                text: String(data.lastMessageText),
-                time: String(data.lastMessageTime || ''),
-              };
-            }
+            previews1[partner] = {
+              text: String(data.lastMessageText || ''),
+              time: String(data.lastMessageTime || ''),
+            };
             void drainRoomInbox(d.id, 'user1Uid', partner);
           }
         });
@@ -3803,12 +3817,10 @@ function LetsTalkAppContent() {
           const data = d.data();
           const partner = sanitizeUsername(String(data.user1Username || ''));
           if (partner) {
-            if (data.lastMessageText) {
-              previews2[partner] = {
-                text: String(data.lastMessageText),
-                time: String(data.lastMessageTime || ''),
-              };
-            }
+            previews2[partner] = {
+              text: String(data.lastMessageText || ''),
+              time: String(data.lastMessageTime || ''),
+            };
             void drainRoomInbox(d.id, 'user2Uid', partner);
           }
         });
@@ -5069,9 +5081,89 @@ function LetsTalkAppContent() {
   }, [isSelfHoldingPtt, firebaseUser]);
 
   const liveWalkiePeerCount = Object.values(activeWalkiePeers).filter(Boolean).length;
-  const unreadChatCount = contacts.filter(
+
+  // Build unified Chat list: includes all saved Contacts PLUS any random/unsaved user who messaged us
+  const allChatContactsList: ContactItem[] = (() => {
+    const savedMap = new Map<string, ContactItem>();
+    sortedContacts.forEach((c) => {
+      const clean = sanitizeUsername(c.username);
+      if (clean.length >= 3) {
+        savedMap.set(clean, c);
+      }
+    });
+
+    const cleanMyUname = sanitizeUsername(myUsername);
+    const unsavedSet = new Set<string>();
+    Object.keys(chatThreads).forEach((u) => {
+      const clean = sanitizeUsername(u);
+      if (
+        clean.length >= 3 &&
+        clean !== cleanMyUname &&
+        !savedMap.has(clean) &&
+        (chatThreads[u]?.length || 0) > 0
+      ) {
+        unsavedSet.add(clean);
+      }
+    });
+    Object.keys(chatRoomPreviews).forEach((u) => {
+      const clean = sanitizeUsername(u);
+      if (clean.length >= 3 && clean !== cleanMyUname && !savedMap.has(clean)) {
+        unsavedSet.add(clean);
+      }
+    });
+    Object.keys(unreadChatUsernames).forEach((u) => {
+      const clean = sanitizeUsername(u);
+      if (
+        clean.length >= 3 &&
+        clean !== cleanMyUname &&
+        !savedMap.has(clean) &&
+        unreadChatUsernames[u]
+      ) {
+        unsavedSet.add(clean);
+      }
+    });
+
+    const unsavedContacts: ContactItem[] = Array.from(unsavedSet).map((clean, idx) => {
+      const displayName =
+        contactDirectoryNames[clean] || formatDisplayNameFromUsername(clean) || `@${clean}`;
+      return {
+        id: clean,
+        name: displayName,
+        username: clean,
+        initial: displayName.charAt(0).toUpperCase() || clean.charAt(0).toUpperCase() || 'U',
+        avatarColor: AVATAR_COLORS[idx % AVATAR_COLORS.length],
+      };
+    });
+
+    const combined = [...unsavedContacts, ...sortedContacts];
+    return combined.sort((a, b) => {
+      const aClean = sanitizeUsername(a.username);
+      const bClean = sanitizeUsername(b.username);
+      const aUnread = !!unreadChatUsernames[aClean];
+      const bUnread = !!unreadChatUsernames[bClean];
+      if (aUnread && !bUnread) return -1;
+      if (!aUnread && bUnread) return 1;
+      return 0;
+    });
+  })();
+
+  const unreadChatCount = allChatContactsList.filter(
     (c) => !!unreadChatUsernames[sanitizeUsername(c.username)]
   ).length;
+
+  const isLiveCallOngoing =
+    (callStatus === 'ringing' || callStatus === 'connected') && !!activeCallId;
+  const activeCallTargetUsername = isLiveCallOngoing
+    ? sanitizeUsername(selectedContact.username)
+    : '';
+
+  const returnToOngoingCallScreen = (contact?: ContactItem) => {
+    if (contact) {
+      setSelectedContact(contact);
+    }
+    setExpandedContactId(null);
+    setActiveScreen(activeCallMode === 'video' ? 'video-call' : 'audio-call');
+  };
 
   // Filter Contacts & Call History on the Home screen based on the Home Search Bar
   const normalizedHomeSearch = homeHistorySearchQuery.trim().toLowerCase().replace(/^@+/, '');
@@ -5084,13 +5176,43 @@ function LetsTalkAppContent() {
     );
   });
 
-  const filteredCallHistory = callHistory.filter((item) => {
-    if (!normalizedHomeSearch) return true;
-    return (
-      item.contactName.toLowerCase().includes(normalizedHomeSearch) ||
-      item.username.toLowerCase().includes(normalizedHomeSearch)
-    );
-  });
+  const filteredCallHistory = (() => {
+    const baseHistory = [...callHistory];
+    if (isLiveCallOngoing && activeCallTargetUsername.length >= 3) {
+      const alreadyInHistory = baseHistory.some(
+        (h) => sanitizeUsername(h.username) === activeCallTargetUsername
+      );
+      if (!alreadyInHistory) {
+        baseHistory.unshift({
+          id: `live_${activeCallId || activeCallTargetUsername}`,
+          contactName: selectedContact.name,
+          username: activeCallTargetUsername,
+          initial: selectedContact.initial,
+          avatarColor: selectedContact.avatarColor,
+          callType: activeCallMode,
+          timeLabel: 'Live Now',
+        });
+      }
+    }
+
+    // Deduplicate strictly for the Home section: show only 1 latest call history row per contact
+    const seenUsernames = new Set<string>();
+    const uniqueHomeHistory = baseHistory.filter((item) => {
+      const cleanUname = sanitizeUsername(item.username);
+      const dedupeKey = cleanUname || item.id;
+      if (seenUsernames.has(dedupeKey)) return false;
+      seenUsernames.add(dedupeKey);
+      return true;
+    });
+
+    return uniqueHomeHistory.filter((item) => {
+      if (!normalizedHomeSearch) return true;
+      return (
+        item.contactName.toLowerCase().includes(normalizedHomeSearch) ||
+        item.username.toLowerCase().includes(normalizedHomeSearch)
+      );
+    });
+  })();
 
   const filterContactsByQuery = (list: ContactItem[], rawQuery: string): ContactItem[] => {
     const q = rawQuery.trim().toLowerCase().replace(/^@+/, '');
@@ -5104,7 +5226,7 @@ function LetsTalkAppContent() {
 
   const filteredContactsTabList = filterContactsByQuery(sortedContacts, contactsSearchQuery);
   const filteredTalkieContactsList = filterContactsByQuery(sortedContacts, talkieSearchQuery);
-  const filteredChatContactsList = filterContactsByQuery(sortedContacts, chatSearchQuery);
+  const filteredChatContactsList = filterContactsByQuery(allChatContactsList, chatSearchQuery);
 
   // Always start main tabs (especially Profile) cleanly from top without disturbing background scroll when opening Contact Detail overlay
   useEffect(() => {
@@ -5370,7 +5492,7 @@ function LetsTalkAppContent() {
                   )}
                 </div>
 
-                {callHistory.length === 0 ? (
+                {callHistory.length === 0 && !isLiveCallOngoing ? (
                   <div className="bg-white min-h-[54vh] flex flex-col items-center justify-center px-4 text-center">
                     <div className="w-14 h-14 mx-auto rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
                       <Clock className="w-7 h-7" />
@@ -5401,15 +5523,51 @@ function LetsTalkAppContent() {
                         avatarColor: item.avatarColor,
                       };
                       const historyPhotoUrl = contactPhotos[cleanItemUname];
+                      const isThisContactInActiveCall =
+                        isLiveCallOngoing && cleanItemUname === activeCallTargetUsername;
+
                       return (
-                        <div
+                        <motion.div
                           key={item.id}
-                          className="bg-white px-2 py-2.5 flex items-center justify-between gap-3"
+                          onClick={
+                            isThisContactInActiveCall
+                              ? () => returnToOngoingCallScreen(historyContact)
+                              : undefined
+                          }
+                          animate={
+                            isThisContactInActiveCall
+                              ? {
+                                  boxShadow: [
+                                    '0 0 0 0px rgba(0, 102, 255, 0.28), 0 4px 16px rgba(0, 102, 255, 0.14)',
+                                    '0 0 0 5px rgba(0, 102, 255, 0.16), 0 8px 24px rgba(0, 102, 255, 0.26)',
+                                    '0 0 0 0px rgba(0, 102, 255, 0.28), 0 4px 16px rgba(0, 102, 255, 0.14)',
+                                  ],
+                                  scale: [1, 1.008, 1],
+                                }
+                              : { boxShadow: '0 0 0 0px rgba(0,0,0,0)', scale: 1 }
+                          }
+                          transition={
+                            isThisContactInActiveCall
+                              ? { duration: 2.1, repeat: Infinity, ease: 'easeInOut' }
+                              : { duration: 0.2 }
+                          }
+                          className={`px-3 py-2.5 flex items-center justify-between gap-3 transition-colors ${
+                            isThisContactInActiveCall
+                              ? 'rounded-[20px] border-2 border-[#0066FF] bg-gradient-to-r from-[#EBF3FF]/90 via-[#F5F9FF] to-[#EBF3FF]/90 cursor-pointer'
+                              : 'bg-white'
+                          }`}
                         >
                           <button
                             type="button"
-                            onClick={() => openContactDetail(historyContact, 'home')}
-                            className="flex items-center gap-3.5 min-w-0 flex-1 text-left rounded-2xl py-0.5 -ml-1 pl-1 hover:bg-slate-50 active:bg-blue-50/60 transition-colors cursor-pointer"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (isThisContactInActiveCall) {
+                                returnToOngoingCallScreen(historyContact);
+                              } else {
+                                openContactDetail(historyContact, 'home');
+                              }
+                            }}
+                            className="flex items-center gap-3.5 min-w-0 flex-1 text-left rounded-2xl py-0.5 -ml-1 pl-1 hover:bg-slate-50/60 active:bg-blue-50/60 transition-colors cursor-pointer"
                           >
                             <div className="relative shrink-0">
                               {historyPhotoUrl ? (
@@ -5417,11 +5575,17 @@ function LetsTalkAppContent() {
                                   src={historyPhotoUrl}
                                   alt={item.contactName}
                                   referrerPolicy="no-referrer"
-                                  className="w-11 h-11 rounded-full object-cover border border-blue-100"
+                                  className={`w-11 h-11 rounded-full object-cover border ${
+                                    isThisContactInActiveCall
+                                      ? 'border-[#0066FF] ring-2 ring-[#0066FF]/30'
+                                      : 'border-blue-100'
+                                  }`}
                                 />
                               ) : (
                                 <div
-                                  className={`w-11 h-11 rounded-full ${item.avatarColor} text-white font-bold text-lg flex items-center justify-center`}
+                                  className={`w-11 h-11 rounded-full ${item.avatarColor} text-white font-bold text-lg flex items-center justify-center ${
+                                    isThisContactInActiveCall ? 'ring-2 ring-[#0066FF]/30' : ''
+                                  }`}
                                 >
                                   {item.initial}
                                 </div>
@@ -5438,46 +5602,95 @@ function LetsTalkAppContent() {
                                 <span className="text-[15px] font-bold text-[#111827] truncate">
                                   {item.contactName}
                                 </span>
-                                {item.timeLabel && (
-                                  <span className="text-[11px] font-semibold text-[#64748B] whitespace-nowrap shrink-0 tabular-nums">
-                                    {formatTimeWithAmPm(item.timeLabel)}
+                                {isThisContactInActiveCall ? (
+                                  <span className="px-2 py-0.5 rounded-full bg-[#0066FF] text-white text-[10px] font-extrabold tracking-wide whitespace-nowrap shrink-0 tabular-nums">
+                                    {callStatus === 'connected'
+                                      ? formatCallDuration(callSeconds)
+                                      : 'Ringing...'}
                                   </span>
+                                ) : (
+                                  item.timeLabel && (
+                                    <span className="text-[11px] font-semibold text-[#64748B] whitespace-nowrap shrink-0 tabular-nums">
+                                      {formatTimeWithAmPm(item.timeLabel)}
+                                    </span>
+                                  )
                                 )}
                               </div>
                               <div className="flex items-center gap-1.5 text-xs text-[#526074] truncate mt-0.5">
-                                {item.callType === 'incoming' ? (
-                                  <PhoneIncoming className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                {isThisContactInActiveCall ? (
+                                  <span className="text-[#0066FF] font-bold truncate">
+                                    Tap to return to live {activeCallMode} call
+                                  </span>
                                 ) : (
-                                  <PhoneOutgoing className="w-3.5 h-3.5 text-[#0066FF] shrink-0" />
+                                  <>
+                                    {item.callType === 'incoming' ? (
+                                      <PhoneIncoming className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                    ) : (
+                                      <PhoneOutgoing className="w-3.5 h-3.5 text-[#0066FF] shrink-0" />
+                                    )}
+                                    <span className="font-mono text-[#0066FF] font-semibold truncate">
+                                      {formatUsername(item.username)}
+                                    </span>
+                                    <span className="shrink-0">•</span>
+                                    <span className="capitalize shrink-0">{item.callType}</span>
+                                  </>
                                 )}
-                                <span className="font-mono text-[#0066FF] font-semibold truncate">
-                                  {formatUsername(item.username)}
-                                </span>
-                                <span className="shrink-0">•</span>
-                                <span className="capitalize shrink-0">{item.callType}</span>
                               </div>
                             </div>
                           </button>
 
-                          <div className="flex items-center gap-1.5 shrink-0">
+                          {isThisContactInActiveCall ? (
                             <button
                               type="button"
-                              onClick={() => startAudioCall(historyContact)}
-                              className="w-10 h-10 rounded-full bg-[#E0F2FE] hover:bg-[#BAE6FD] text-[#0284C7] flex items-center justify-center cursor-pointer"
-                              title="Audio Call"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                returnToOngoingCallScreen(historyContact);
+                              }}
+                              title="Return to active call"
+                              aria-label="Return to active call"
+                              className="px-3.5 h-10 rounded-full bg-[#0066FF] hover:bg-[#0055D4] text-white flex items-center justify-center gap-1.5 shadow-md shadow-blue-500/25 shrink-0 cursor-pointer"
                             >
-                              <Phone className="w-4 h-4 fill-[#0284C7]" />
+                              <div className="flex items-end gap-[3px] h-4">
+                                {[14, 22, 10, 24, 16].map((barPeak, idx) => (
+                                  <motion.span
+                                    key={idx}
+                                    animate={{
+                                      height: isMuted
+                                        ? [4, 4, 4]
+                                        : [5, barPeak, 7, Math.max(8, barPeak - 5), 5],
+                                    }}
+                                    transition={{
+                                      duration: 0.55 + (idx % 3) * 0.12,
+                                      repeat: Infinity,
+                                      ease: 'easeInOut',
+                                    }}
+                                    className="w-[3px] rounded-full bg-white"
+                                    style={{ height: 6 }}
+                                  />
+                                ))}
+                              </div>
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => startVideoCall(historyContact)}
-                              className="w-10 h-10 rounded-full bg-[#EBF3FF] hover:bg-[#D7E8FF] text-[#0066FF] flex items-center justify-center cursor-pointer"
-                              title="Video Call"
-                            >
-                              <Video className="w-4 h-4 fill-[#0066FF]" />
-                            </button>
-                          </div>
-                        </div>
+                          ) : (
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => startAudioCall(historyContact)}
+                                className="w-10 h-10 rounded-full bg-[#E0F2FE] hover:bg-[#BAE6FD] text-[#0284C7] flex items-center justify-center cursor-pointer"
+                                title="Audio Call"
+                              >
+                                <Phone className="w-4 h-4 fill-[#0284C7]" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => startVideoCall(historyContact)}
+                                className="w-10 h-10 rounded-full bg-[#EBF3FF] hover:bg-[#D7E8FF] text-[#0066FF] flex items-center justify-center cursor-pointer"
+                                title="Video Call"
+                              >
+                                <Video className="w-4 h-4 fill-[#0066FF]" />
+                              </button>
+                            </div>
+                          )}
+                        </motion.div>
                       );
                     })}
                   </div>
@@ -5776,18 +5989,45 @@ function LetsTalkAppContent() {
                     const cleanUname = sanitizeUsername(contact.username);
                     const isPinned = pinnedUsernames.includes(cleanUname);
                     const isBlocked = blockedUsernames.includes(cleanUname);
-                    const isExpanded = expandedContactId === contact.id;
+                    const isThisContactInActiveCall =
+                      isLiveCallOngoing && cleanUname === activeCallTargetUsername;
+                    const isExpanded = !isThisContactInActiveCall && expandedContactId === contact.id;
                     const photoUrl = contactPhotos[cleanUname];
 
                     return (
-                      <div
+                      <motion.div
                         key={contact.id}
-                        className="bg-white rounded-[20px] border border-blue-100 overflow-hidden transition-colors"
+                        animate={
+                          isThisContactInActiveCall
+                            ? {
+                                boxShadow: [
+                                  '0 0 0 0px rgba(0, 102, 255, 0.28), 0 4px 16px rgba(0, 102, 255, 0.14)',
+                                  '0 0 0 5px rgba(0, 102, 255, 0.16), 0 8px 24px rgba(0, 102, 255, 0.26)',
+                                  '0 0 0 0px rgba(0, 102, 255, 0.28), 0 4px 16px rgba(0, 102, 255, 0.14)',
+                                ],
+                                scale: [1, 1.008, 1],
+                              }
+                            : { boxShadow: '0 0 0 0px rgba(0,0,0,0)', scale: 1 }
+                        }
+                        transition={
+                          isThisContactInActiveCall
+                            ? { duration: 2.1, repeat: Infinity, ease: 'easeInOut' }
+                            : { duration: 0.2 }
+                        }
+                        className={`rounded-[20px] overflow-hidden transition-colors ${
+                          isThisContactInActiveCall
+                            ? 'border-2 border-[#0066FF] bg-gradient-to-r from-[#EBF3FF]/90 via-[#F5F9FF] to-[#EBF3FF]/90'
+                            : 'bg-white border border-blue-100'
+                        }`}
                       >
                         <div className="flex items-center justify-between gap-2 px-4 py-3">
                           <button
                             type="button"
                             onClick={() => {
+                              if (isThisContactInActiveCall) {
+                                returnToOngoingCallScreen(contact);
+                                return;
+                              }
                               playTapSound();
                               setExpandedContactId((prev) =>
                                 prev === contact.id ? null : contact.id
@@ -5808,11 +6048,17 @@ function LetsTalkAppContent() {
                                       return next;
                                     });
                                   }}
-                                  className="w-12 h-12 rounded-full object-cover border border-blue-100"
+                                  className={`w-12 h-12 rounded-full object-cover border ${
+                                    isThisContactInActiveCall
+                                      ? 'border-[#0066FF] ring-2 ring-[#0066FF]/30'
+                                      : 'border-blue-100'
+                                  }`}
                                 />
                               ) : (
                                 <div
-                                  className={`w-12 h-12 rounded-full ${contact.avatarColor} text-white font-bold text-xl flex items-center justify-center`}
+                                  className={`w-12 h-12 rounded-full ${contact.avatarColor} text-white font-bold text-xl flex items-center justify-center ${
+                                    isThisContactInActiveCall ? 'ring-2 ring-[#0066FF]/30' : ''
+                                  }`}
                                 >
                                   {contact.initial}
                                 </div>
@@ -5829,6 +6075,13 @@ function LetsTalkAppContent() {
                                 <span className="text-base font-bold text-[#111827] truncate">
                                   {contact.name}
                                 </span>
+                                {isThisContactInActiveCall && (
+                                  <span className="px-2 py-0.5 rounded-full bg-[#0066FF] text-white text-[10px] font-extrabold tracking-wide whitespace-nowrap shrink-0 tabular-nums">
+                                    {callStatus === 'connected'
+                                      ? formatCallDuration(callSeconds)
+                                      : 'Ringing...'}
+                                  </span>
+                                )}
                                 {isPinned && (
                                   <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-400 shrink-0" />
                                 )}
@@ -5838,20 +6091,58 @@ function LetsTalkAppContent() {
                                   </span>
                                 )}
                               </div>
-                              <div className="text-xs font-mono font-semibold text-[#0066FF] truncate">
-                                {formatUsername(contact.username)}
+                              <div className="text-xs font-semibold truncate">
+                                {isThisContactInActiveCall ? (
+                                  <span className="text-[#0066FF] font-bold">
+                                    Tap to return to live {activeCallMode} call
+                                  </span>
+                                ) : (
+                                  <span className="font-mono text-[#0066FF]">
+                                    {formatUsername(contact.username)}
+                                  </span>
+                                )}
                               </div>
                             </div>
                           </button>
 
-                          <button
-                            type="button"
-                            onClick={() => openContactDetail(contact, 'contacts')}
-                            aria-label={`View details for ${contact.name}`}
-                            className="w-10 h-10 rounded-full hover:bg-[#EBF3FF] text-[#64748B] hover:text-[#0066FF] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
-                          >
-                            <ChevronRight className="w-5 h-5" />
-                          </button>
+                          {isThisContactInActiveCall ? (
+                            <button
+                              type="button"
+                              onClick={() => returnToOngoingCallScreen(contact)}
+                              title="Return to active call"
+                              aria-label="Return to active call"
+                              className="px-3.5 h-10 rounded-full bg-[#0066FF] hover:bg-[#0055D4] text-white flex items-center justify-center gap-1.5 shadow-md shadow-blue-500/25 shrink-0 cursor-pointer"
+                            >
+                              <div className="flex items-end gap-[3px] h-4">
+                                {[14, 22, 10, 24, 16].map((barPeak, idx) => (
+                                  <motion.span
+                                    key={idx}
+                                    animate={{
+                                      height: isMuted
+                                        ? [4, 4, 4]
+                                        : [5, barPeak, 7, Math.max(8, barPeak - 5), 5],
+                                    }}
+                                    transition={{
+                                      duration: 0.55 + (idx % 3) * 0.12,
+                                      repeat: Infinity,
+                                      ease: 'easeInOut',
+                                    }}
+                                    className="w-[3px] rounded-full bg-white"
+                                    style={{ height: 6 }}
+                                  />
+                                ))}
+                              </div>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => openContactDetail(contact, 'contacts')}
+                              aria-label={`View details for ${contact.name}`}
+                              className="w-10 h-10 rounded-full hover:bg-[#EBF3FF] text-[#64748B] hover:text-[#0066FF] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                            >
+                              <ChevronRight className="w-5 h-5" />
+                            </button>
+                          )}
                         </div>
 
                         <AnimatePresence initial={false}>
@@ -5901,7 +6192,7 @@ function LetsTalkAppContent() {
                             </motion.div>
                           )}
                         </AnimatePresence>
-                      </div>
+                      </motion.div>
                     );
                   })}
                 </div>
@@ -6350,7 +6641,7 @@ function LetsTalkAppContent() {
                 </button>
               </div>
 
-              {contacts.length > 0 && (
+              {allChatContactsList.length > 0 && (
                 <div className="w-full rounded-2xl bg-[#F8FAFF] border border-blue-100 focus-within:border-[#0066FF] focus-within:bg-white px-3.5 sm:px-4 py-2.5 flex items-center justify-between gap-2.5 transition-colors">
                   <Search className="w-4 h-4 text-[#0066FF] shrink-0" />
                   <input
@@ -6373,16 +6664,16 @@ function LetsTalkAppContent() {
                 </div>
               )}
 
-              {contacts.length === 0 ? (
+              {allChatContactsList.length === 0 ? (
                 <div className="bg-white rounded-[24px] p-10 border border-blue-100 text-center">
                   <div className="w-16 h-16 mx-auto rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
                     <MessageSquare className="w-8 h-8" />
                   </div>
                   <h3 className="mt-4 text-lg font-extrabold text-[#111827]">
-                    No contacts for chat yet
+                    No chats yet
                   </h3>
                   <p className="mt-1 text-sm text-[#526074]">
-                    Add a friend in Contacts first, then they will appear here for messaging.
+                    Messages from anyone or your saved contacts will appear right here.
                   </p>
                 </div>
               ) : filteredChatContactsList.length === 0 ? (
@@ -7618,167 +7909,512 @@ function LetsTalkAppContent() {
 
           {/* ======================================================
               ACTIVE AUDIO CALL SCREEN (REAL WEBRTC + MIC STREAM)
+              Full-screen edge-to-edge layout (hides LetsTalk top header),
+              restores Ringing • P2P Direct... & Dialing..., places Timer/Dialing beside
+              the status badge, places Network Speed on the right, and renders realistic 3D icons
              ====================================================== */}
-          {activeScreen === 'audio-call' && (
-            <motion.div
-              key="screen-audio"
-              initial={{ opacity: 0, y: 12 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -12 }}
-              transition={{ duration: 0.2 }}
-              className="max-w-lg mx-auto bg-white rounded-[28px] p-6 sm:p-8 border border-blue-100 flex flex-col justify-between gap-7"
-            >
-              <div className="flex items-center justify-between pb-3 border-b border-blue-50 text-xs font-bold">
-                <span
-                  className={`flex items-center gap-1.5 ${
-                    callStatus === 'failed' ? 'text-rose-600' : 'text-[#10B981]'
-                  }`}
+          {activeScreen === 'audio-call' && (() => {
+            const activeCallerCleanUname = sanitizeUsername(selectedContact.username);
+            const activeCallerPhotoUrl = contactPhotos[activeCallerCleanUname];
+            const audioWaveHeights = [32, 46, 62, 80, 64, 98, 72, 58, 86, 68, 44, 58];
+
+            return (
+              <motion.div
+                key="screen-audio"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.18 }}
+                className="fixed inset-x-0 top-0 bottom-16 md:bottom-0 z-[35] bg-white overflow-y-auto overflow-x-hidden select-none flex flex-col justify-between"
+              >
+                {/* Full-Screen Soft Multi-Layered Silk Wave Backdrop */}
+                <svg
+                  viewBox="0 0 430 900"
+                  fill="none"
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                  className="absolute inset-0 w-full h-full pointer-events-none"
                 >
-                  {callStatus === 'failed' ? (
-                    <AlertCircle className="w-4 h-4" />
-                  ) : (
-                    <ShieldCheck className="w-4 h-4" />
-                  )}
-                  <span>
-                    {callStatus === 'connected'
-                      ? adaptiveCallProfile === 'ultralow'
-                        ? 'Connected • Ultra-Low Data'
-                        : adaptiveCallProfile === 'lowdata'
-                        ? 'Connected • Low-Data Mode'
-                        : 'Connected • HD Voice'
-                      : callStatus === 'failed'
-                      ? 'Call Not Connected'
-                      : 'Ringing • P2P Direct...'}
-                  </span>
-                </span>
-                <span className="font-mono tabular-nums text-[#111827] text-sm font-extrabold">
-                  {callStatus === 'connected'
-                    ? formatCallDuration(callSeconds)
-                    : callStatus === 'failed'
-                    ? 'Failed'
-                    : 'Dialing...'}
-                </span>
-              </div>
+                  <defs>
+                    <linearGradient id="fullCallTopWave1" x1="0" y1="0" x2="350" y2="300" gradientUnits="userSpaceOnUse">
+                      <stop offset="0%" stopColor="#D7ECFF" stopOpacity="0.95" />
+                      <stop offset="52%" stopColor="#EDF6FF" stopOpacity="0.72" />
+                      <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
+                    </linearGradient>
+                    <linearGradient id="fullCallTopRibbon" x1="310" y1="0" x2="0" y2="275" gradientUnits="userSpaceOnUse">
+                      <stop offset="0%" stopColor="#7AB8FF" stopOpacity="0.65" />
+                      <stop offset="55%" stopColor="#B5D9FF" stopOpacity="0.45" />
+                      <stop offset="100%" stopColor="#E6F3FF" stopOpacity="0.08" />
+                    </linearGradient>
+                    <linearGradient id="fullCallRightWave" x1="430" y1="330" x2="155" y2="850" gradientUnits="userSpaceOnUse">
+                      <stop offset="0%" stopColor="#89C2FF" stopOpacity="0.58" />
+                      <stop offset="50%" stopColor="#CCE4FF" stopOpacity="0.48" />
+                      <stop offset="100%" stopColor="#F5FAFF" stopOpacity="0.18" />
+                    </linearGradient>
+                  </defs>
+                  <path
+                    d="M0 0 H322 C258 102 120 156 0 272 Z"
+                    fill="url(#fullCallTopWave1)"
+                  />
+                  <path
+                    d="M284 0 C224 98 104 150 0 255 L0 288 C116 174 244 120 318 0 Z"
+                    fill="url(#fullCallTopRibbon)"
+                  />
+                  <path
+                    d="M304 0 C244 100 116 156 0 268"
+                    stroke="#6EB0FF"
+                    strokeOpacity="0.62"
+                    strokeWidth="1.8"
+                  />
+                  <path
+                    d="M430 270 C382 392 314 478 222 552 C312 544 376 496 430 432 Z"
+                    fill="url(#fullCallRightWave)"
+                  />
+                  <path
+                    d="M430 325 C360 468 254 532 114 576"
+                    stroke="#7EB9FF"
+                    strokeOpacity="0.52"
+                    strokeWidth="1.8"
+                  />
+                  <path
+                    d="M430 795 C352 835 285 865 218 900 H430 Z"
+                    fill="url(#fullCallRightWave)"
+                  />
+                </svg>
 
-              <div className="py-2 flex flex-col items-center text-center">
-                <div
-                  className={`w-24 h-24 rounded-full ${selectedContact.avatarColor} text-white font-extrabold text-4xl flex items-center justify-center ring-8 ring-blue-50`}
-                >
-                  {selectedContact.initial}
-                </div>
-                <h2 className="mt-4 text-2xl font-extrabold text-[#111827]">
-                  {selectedContact.name}
-                </h2>
-                <div className="text-xs font-mono font-semibold text-[#0066FF] mt-0.5">
-                  {formatUsername(selectedContact.username)}
-                </div>
+                {/* Inner Full-Screen Container */}
+                <div className="relative z-10 w-full max-w-md mx-auto flex-1 flex flex-col justify-between px-4 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))] pb-6">
+                  {/* Top Bar:
+                      Left Cluster: [Status / Mode Pill] + [Dialing... / Timer Pill right next to it]
+                      Right Side:   [Live Network Speed Indicator where timer used to be] */}
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-wrap">
+                      {/* 1. P2P / HD Voice / Low-Data / Ultra-Low Data Pill */}
+                      <div
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border shadow-[0_3px_10px_rgba(5,150,71,0.12)] transition-colors ${
+                          callStatus === 'failed'
+                            ? 'bg-rose-50/95 border-rose-300 text-rose-700'
+                            : 'bg-gradient-to-r from-[#D2FBE1] via-[#E4FCEE] to-[#D2FBE1] border-[#6EE09B] text-[#058743]'
+                        }`}
+                      >
+                        {callStatus === 'failed' ? (
+                          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                        ) : (
+                          <svg
+                            viewBox="0 0 24 24"
+                            className="w-4 h-4 shrink-0 drop-shadow-xs"
+                            fill="none"
+                            aria-hidden="true"
+                          >
+                            <path
+                              d="M12 2L4 5.4V11.2C4 16.55 7.41 21.54 12 22.8C16.59 21.54 20 16.55 20 11.2V5.4L12 2Z"
+                              fill="#059647"
+                            />
+                            <path
+                              d="M8.8 12.2L11 14.4L15.5 9.8"
+                              stroke="#FFFFFF"
+                              strokeWidth="2.3"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                        )}
+                        <span className="text-[12px] sm:text-[13px] font-extrabold tracking-tight whitespace-nowrap">
+                          {callStatus === 'connected'
+                            ? adaptiveCallProfile === 'ultralow'
+                              ? 'Connected • Ultra-Low Data'
+                              : adaptiveCallProfile === 'lowdata'
+                              ? 'Connected • Low-Data Mode'
+                              : 'Connected • HD Voice'
+                            : callStatus === 'failed'
+                            ? 'Call Not Connected'
+                            : 'Ringing • P2P Direct...'}
+                        </span>
+                      </div>
 
-                {mediaNotice && (
-                  <div
-                    className={`mt-2.5 px-3.5 py-2 rounded-2xl text-xs font-semibold max-w-sm ${
-                      callStatus === 'failed'
-                        ? 'bg-rose-50 text-rose-700 border border-rose-200'
-                        : 'bg-blue-50 text-[#0066FF]'
-                    }`}
-                  >
-                    {mediaNotice}
-                  </div>
-                )}
+                      {/* 2. Dialing... / Timer Pill positioned directly beside the P2P/HD badge */}
+                      <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#F2F8FF]/95 border border-[#84B9FF] shadow-[0_3px_10px_rgba(0,102,255,0.1)] text-[#092152] shrink-0">
+                        <svg
+                          viewBox="0 0 24 24"
+                          className="w-3.5 h-3.5 text-[#0D3175] shrink-0"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden="true"
+                        >
+                          <line x1="10" y1="2" x2="14" y2="2" />
+                          <line x1="12" y1="2" x2="12" y2="5" />
+                          <line x1="18.5" y1="6" x2="20" y2="4.5" />
+                          <circle cx="12" cy="13.5" r="7.5" />
+                          <polyline points="12 9.5 12 13.5 14.5 13.5" />
+                        </svg>
+                        <span className="font-mono tabular-nums text-[12px] sm:text-[13px] font-extrabold tracking-tight whitespace-nowrap">
+                          {callStatus === 'connected'
+                            ? formatCallDuration(callSeconds)
+                            : callStatus === 'failed'
+                            ? 'Failed'
+                            : 'Dialing...'}
+                        </span>
+                      </div>
+                    </div>
 
-                {/* Lightweight GPU-animated Voice Activity Bars (zero AudioContext mic interference) */}
-                <div className="mt-6 flex items-end justify-center gap-1.5 h-10">
-                  {micWaveBars.map((h, i) => (
+                    {/* 3. Right Side: Live Network Speed Indicator (Fast / Good / Slow) */}
                     <div
-                      key={i}
-                      className={`w-1.5 rounded-full transition-all duration-300 ${
-                        isMuted
-                          ? 'bg-slate-300'
+                      aria-label={`Network status: ${networkBarConfig.label}`}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/90 border border-blue-200/90 shadow-xs shrink-0 select-none pointer-events-none"
+                    >
+                      <DynamicSignalBarsIcon quality={networkQuality} />
+                      <span className={`text-xs font-extrabold tracking-tight ${networkBarConfig.textClass}`}>
+                        {networkQuality === 'excellent'
+                          ? 'Fast'
+                          : networkQuality === 'medium'
+                          ? 'Good'
+                          : 'Slow'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Center Stage: Double-Ring Glossy Avatar, Name, @username, 3D Equalizer Bars & Status */}
+                  <div className="my-auto py-3 flex flex-col items-center text-center">
+                    {/* Double-Ring Glowing Blue Avatar */}
+                    <div className="p-[4.5px] rounded-full bg-gradient-to-b from-[#7BB7FF] via-[#4A96FF] to-[#2678F5] shadow-[0_18px_40px_rgba(0,108,255,0.26)]">
+                      <div className="p-[4px] rounded-full bg-white">
+                        {activeCallerPhotoUrl ? (
+                          <img
+                            src={activeCallerPhotoUrl}
+                            alt={selectedContact.name}
+                            referrerPolicy="no-referrer"
+                            className="w-[128px] h-[128px] sm:w-[138px] sm:h-[138px] rounded-full object-cover"
+                          />
+                        ) : (
+                          <div className="w-[128px] h-[128px] sm:w-[138px] sm:h-[138px] rounded-full bg-gradient-to-b from-[#1A85FF] via-[#056BE8] to-[#0051C4] text-white font-extrabold text-[64px] leading-none flex items-center justify-center shadow-[inset_0_3px_8px_rgba(255,255,255,0.45)]">
+                            {selectedContact.initial}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Contact Display Name */}
+                    <h2 className="mt-5 text-[28px] sm:text-[31px] leading-tight font-extrabold text-[#0B1528] tracking-tight">
+                      {selectedContact.name}
+                    </h2>
+
+                    {/* @username Subtitle */}
+                    <div className="mt-1 text-[16px] font-semibold text-[#4B6282] tracking-tight">
+                      {formatUsername(selectedContact.username)}
+                    </div>
+
+                    {mediaNotice && (
+                      <div
+                        className={`mt-2.5 px-3.5 py-1.5 rounded-2xl text-xs font-semibold max-w-sm ${
+                          callStatus === 'failed'
+                            ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                            : 'bg-blue-50/90 text-[#0066FF] border border-blue-200'
+                        }`}
+                      >
+                        {mediaNotice}
+                      </div>
+                    )}
+
+                    {/* 12 Glossy 3D Pill Voice Equalizer Bars */}
+                    <div className="mt-6 flex items-end justify-center gap-2 h-12">
+                      {audioWaveHeights.map((baseHeight, i) => {
+                        const liveHeight = micWaveBars[i % micWaveBars.length] ?? baseHeight;
+                        const barPct = isMuted
+                          ? 22
                           : callStatus === 'connected'
-                          ? 'bg-[#0066FF] animate-pulse'
-                          : 'bg-blue-300'
-                      }`}
-                      style={{
-                        height: isMuted
-                          ? '8px'
-                          : `${Math.max(24, Math.min(100, h * (isLoudBoost ? 1 : 0.78)))}%`,
-                        animationDelay: `${i * 90}ms`,
-                      }}
-                    />
-                  ))}
+                          ? Math.max(26, Math.min(100, Math.round(baseHeight * 0.52 + liveHeight * 0.48)))
+                          : baseHeight;
+                        return (
+                          <div
+                            key={i}
+                            className={`w-[8.5px] rounded-full transition-all duration-300 ${
+                              isMuted
+                                ? 'bg-slate-300'
+                                : 'bg-gradient-to-b from-[#29D2FF] via-[#0B7EFF] to-[#004EC2] shadow-[0_4px_10px_rgba(11,126,255,0.34),inset_0_1px_2px_rgba(255,255,255,0.65)] animate-pulse'
+                            }`}
+                            style={{
+                              height: `${barPct}%`,
+                              animationDelay: `${i * 85}ms`,
+                            }}
+                          />
+                        );
+                      })}
+                    </div>
+
+                    {/* Call Sub-Status Label Below Equalizer Bars */}
+                    <div className="mt-3.5 text-[18px] font-semibold text-[#2A4778] tracking-tight">
+                      {callStatus === 'connected'
+                        ? isMuted
+                          ? 'Microphone Muted'
+                          : 'Connected'
+                        : callStatus === 'failed'
+                        ? 'Call Failed'
+                        : 'Calling...'}
+                    </div>
+                  </div>
+
+                  {/* Popover Tray when "More" is tapped (2x Loud & Noise Cut) */}
+                  <AnimatePresence>
+                    {showAudioCallMoreMenu && (
+                      <motion.div
+                        initial={{ opacity: 0, y: 10, scale: 0.96 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        exit={{ opacity: 0, y: 10, scale: 0.96 }}
+                        transition={{ duration: 0.16 }}
+                        className="mb-3 mx-auto w-full max-w-xs rounded-2xl bg-white/95 backdrop-blur-md border border-blue-200 shadow-lg p-2 grid grid-cols-2 gap-2"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setIsLoudBoost(!isLoudBoost)}
+                          className={`min-h-[42px] px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                            isLoudBoost
+                              ? 'bg-[#0066FF] text-white'
+                              : 'bg-[#F0F6FF] text-[#1E3A5F] hover:bg-blue-100'
+                          }`}
+                        >
+                          <Volume2 className="w-4 h-4 shrink-0" />
+                          <span>2x Loud {isLoudBoost ? 'ON' : 'OFF'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => void toggleNoiseCutCall()}
+                          className={`min-h-[42px] px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                            isNoiseCut
+                              ? 'bg-[#0066FF] text-white'
+                              : 'bg-[#F0F6FF] text-[#1E3A5F] hover:bg-blue-100'
+                          }`}
+                        >
+                          <Sliders className="w-4 h-4 shrink-0" />
+                          <span>Noise Cut {isNoiseCut ? 'ON' : 'OFF'}</span>
+                        </button>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+
+                  {/* Bottom 6 Realistic 3D Circular Controls Grid:
+                      Row 1: Speaker | Keyboard | Video
+                      Row 2: Mute    | End Call | More */}
+                  <div className="grid grid-cols-3 gap-y-5 gap-x-4 pt-1">
+                    {/* 1. Speaker (Realistic 3D Loudspeaker + Sound Waves) */}
+                    <div className="flex flex-col items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsSpeakerOn(!isSpeakerOn)}
+                        aria-label="Toggle Speaker"
+                        className={`p-[3.5px] rounded-full transition-transform active:scale-95 cursor-pointer ${
+                          isSpeakerOn
+                            ? 'bg-gradient-to-b from-[#74B8FF] via-[#3A8CFF] to-[#1167E8] shadow-[0_12px_28px_rgba(11,115,255,0.34)]'
+                            : 'bg-gradient-to-b from-[#BDD3EE] via-[#A9C4E6] to-[#91B2DC] shadow-[0_10px_22px_rgba(135,166,206,0.32)]'
+                        }`}
+                      >
+                        <div
+                          className={`w-[76px] h-[76px] sm:w-[82px] sm:h-[82px] rounded-full border-[2.5px] border-white flex items-center justify-center transition-all ${
+                            isSpeakerOn
+                              ? 'bg-gradient-to-b from-[#1D88FF] via-[#0870F2] to-[#005AD1] shadow-[inset_0_3px_6px_rgba(255,255,255,0.45)]'
+                              : 'bg-gradient-to-b from-[#EBF2FA] via-[#DCE7F5] to-[#CBD9EC] shadow-[inset_0_3px_6px_rgba(255,255,255,0.85)]'
+                          }`}
+                        >
+                          <svg viewBox="0 0 36 36" className="w-10 h-10 drop-shadow-[0_2px_4px_rgba(0,40,110,0.25)]" fill="none">
+                            <path
+                              d="M6.5 14.2H11.6L18.4 8.6C19.3 7.85 20.6 8.5 20.6 9.65V26.35C20.6 27.5 19.3 28.15 18.4 27.4L11.6 21.8H6.5C5.4 21.8 4.5 20.9 4.5 19.8V16.2C4.5 15.1 5.4 14.2 6.5 14.2Z"
+                              fill="#FFFFFF"
+                            />
+                            {isSpeakerOn ? (
+                              <>
+                                <path
+                                  d="M24.5 13.2C26.2 14.6 27.2 16.2 27.2 18C27.2 19.8 26.2 21.4 24.5 22.8"
+                                  stroke="#FFFFFF"
+                                  strokeWidth="2.8"
+                                  strokeLinecap="round"
+                                />
+                                <path
+                                  d="M27.8 9.8C30.5 12.1 32 14.9 32 18C32 21.1 30.5 23.9 27.8 26.2"
+                                  stroke="#FFFFFF"
+                                  strokeWidth="2.8"
+                                  strokeLinecap="round"
+                                />
+                              </>
+                            ) : (
+                              <path
+                                d="M24.5 14.5L31 21M31 14.5L24.5 21"
+                                stroke="#526D8E"
+                                strokeWidth="2.8"
+                                strokeLinecap="round"
+                              />
+                            )}
+                          </svg>
+                        </div>
+                      </button>
+                      <span className="text-[14px] font-bold text-[#111827]">Speaker</span>
+                    </div>
+
+                    {/* 2. Keyboard (Realistic 3D Metallic Slate Keypad with Crisp Embossed Keys) */}
+                    <div className="flex flex-col items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openChatWithContact(selectedContact)}
+                        aria-label="Open Keyboard Chat"
+                        className="p-[3.5px] rounded-full bg-gradient-to-b from-[#BDD3EE] via-[#A9C4E6] to-[#91B2DC] shadow-[0_10px_22px_rgba(135,166,206,0.32)] transition-transform active:scale-95 cursor-pointer"
+                      >
+                        <div className="w-[76px] h-[76px] sm:w-[82px] sm:h-[82px] rounded-full border-[2.5px] border-white bg-gradient-to-b from-[#EBF2FA] via-[#DCE7F5] to-[#CBD9EC] shadow-[inset_0_3px_6px_rgba(255,255,255,0.85)] flex items-center justify-center">
+                          <svg viewBox="0 0 38 28" className="w-10 h-8 drop-shadow-[0_3px_5px_rgba(45,68,98,0.22)]" fill="none">
+                            <defs>
+                              <linearGradient id="kbBodyGrad" x1="0" y1="0" x2="0" y2="28" gradientUnits="userSpaceOnUse">
+                                <stop offset="0%" stopColor="#5C7494" />
+                                <stop offset="100%" stopColor="#3F5673" />
+                              </linearGradient>
+                            </defs>
+                            <rect x="2" y="3" width="34" height="22" rx="4.2" fill="url(#kbBodyGrad)" />
+                            {/* Row 1 Keys */}
+                            <rect x="5.5" y="6.5" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
+                            <rect x="11.2" y="6.5" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
+                            <rect x="17" y="6.5" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
+                            <rect x="22.8" y="6.5" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
+                            <rect x="28.5" y="6.5" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
+                            {/* Row 2 Keys */}
+                            <rect x="5.5" y="12" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
+                            <rect x="11.2" y="12" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
+                            <rect x="17" y="12" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
+                            <rect x="22.8" y="12" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
+                            <rect x="28.5" y="12" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
+                            {/* Row 3 Spacebar + Side Keys */}
+                            <rect x="5.5" y="17.6" width="5" height="3.8" rx="0.9" fill="#F4F8FD" />
+                            <rect x="12.2" y="17.6" width="13.6" height="3.8" rx="0.9" fill="#F4F8FD" />
+                            <rect x="27.5" y="17.6" width="5" height="3.8" rx="0.9" fill="#F4F8FD" />
+                          </svg>
+                        </div>
+                      </button>
+                      <span className="text-[14px] font-bold text-[#111827]">Keyboard</span>
+                    </div>
+
+                    {/* 3. Video (Realistic 3D Glossy White Video Camera Icon) */}
+                    <div className="flex flex-col items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => startVideoCall(selectedContact)}
+                        aria-label="Switch to Video Call"
+                        className="p-[3.5px] rounded-full bg-gradient-to-b from-[#BDD3EE] via-[#A9C4E6] to-[#91B2DC] shadow-[0_10px_22px_rgba(135,166,206,0.32)] transition-transform active:scale-95 cursor-pointer"
+                      >
+                        <div className="w-[76px] h-[76px] sm:w-[82px] sm:h-[82px] rounded-full border-[2.5px] border-white bg-gradient-to-b from-[#EBF2FA] via-[#DCE7F5] to-[#CBD9EC] shadow-[inset_0_3px_6px_rgba(255,255,255,0.85)] flex items-center justify-center">
+                          <svg viewBox="0 0 38 30" className="w-10 h-8 drop-shadow-[0_3px_6px_rgba(70,100,145,0.28)]" fill="none">
+                            <rect x="3" y="5" width="21" height="20" rx="5" fill="#FFFFFF" />
+                            <path
+                              d="M26 11.8L33.2 7.3C34.3 6.6 35.7 7.4 35.7 8.7V21.3C35.7 22.6 34.3 23.4 33.2 22.7L26 18.2V11.8Z"
+                              fill="#FFFFFF"
+                            />
+                          </svg>
+                        </div>
+                      </button>
+                      <span className="text-[14px] font-bold text-[#111827]">Video</span>
+                    </div>
+
+                    {/* 4. Mute (Realistic 3D Studio Capsule Microphone Icon) */}
+                    <div className="flex flex-col items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={toggleMuteCall}
+                        aria-label={isMuted ? 'Unmute Microphone' : 'Mute Microphone'}
+                        className={`p-[3.5px] rounded-full transition-transform active:scale-95 cursor-pointer ${
+                          isMuted
+                            ? 'bg-gradient-to-b from-[#74B8FF] via-[#3A8CFF] to-[#1167E8] shadow-[0_12px_28px_rgba(11,115,255,0.34)]'
+                            : 'bg-gradient-to-b from-[#BDD3EE] via-[#A9C4E6] to-[#91B2DC] shadow-[0_10px_22px_rgba(135,166,206,0.32)]'
+                        }`}
+                      >
+                        <div
+                          className={`w-[76px] h-[76px] sm:w-[82px] sm:h-[82px] rounded-full border-[2.5px] border-white flex items-center justify-center transition-all ${
+                            isMuted
+                              ? 'bg-gradient-to-b from-[#1D88FF] via-[#0870F2] to-[#005AD1] shadow-[inset_0_3px_6px_rgba(255,255,255,0.45)]'
+                              : 'bg-gradient-to-b from-[#EBF2FA] via-[#DCE7F5] to-[#CBD9EC] shadow-[inset_0_3px_6px_rgba(255,255,255,0.85)]'
+                          }`}
+                        >
+                          <svg viewBox="0 0 36 38" className="w-9 h-10 drop-shadow-[0_3px_6px_rgba(70,100,145,0.28)]" fill="none">
+                            <rect x="12.5" y="4.5" width="11" height="17.5" rx="5.5" fill="#FFFFFF" />
+                            <path
+                              d="M7.5 16.8C7.5 22.4 12.2 26.8 18 26.8C23.8 26.8 28.5 22.4 28.5 16.8"
+                              stroke="#FFFFFF"
+                              strokeWidth="3.2"
+                              strokeLinecap="round"
+                            />
+                            <path
+                              d="M18 27V32.5M12.5 32.5H23.5"
+                              stroke="#FFFFFF"
+                              strokeWidth="3.2"
+                              strokeLinecap="round"
+                            />
+                            {isMuted && (
+                              <line
+                                x1="6"
+                                y1="6"
+                                x2="30"
+                                y2="31"
+                                stroke="#FFD1D1"
+                                strokeWidth="3.2"
+                                strokeLinecap="round"
+                              />
+                            )}
+                          </svg>
+                        </div>
+                      </button>
+                      <span className="text-[14px] font-bold text-[#111827]">
+                        {isMuted ? 'Muted' : 'Mute'}
+                      </span>
+                    </div>
+
+                    {/* 5. End Call (Realistic 3D Glossy Crimson Button with Curved White Handset) */}
+                    <div className="flex flex-col items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={endActiveCall}
+                        aria-label="End Call"
+                        className="p-[3.5px] rounded-full bg-gradient-to-b from-[#FF9494] via-[#F95353] to-[#DF2020] shadow-[0_12px_28px_rgba(239,50,50,0.4)] transition-transform active:scale-95 cursor-pointer"
+                      >
+                        <div className="w-[76px] h-[76px] sm:w-[82px] sm:h-[82px] rounded-full border-[2.5px] border-[#FFE3E3] bg-gradient-to-b from-[#FF4747] via-[#EE2222] to-[#C81010] shadow-[inset_0_3px_8px_rgba(255,255,255,0.45)] flex items-center justify-center">
+                          <svg viewBox="0 0 42 24" className="w-11 h-7 drop-shadow-[0_3px_5px_rgba(120,0,0,0.35)]" fill="none">
+                            <path
+                              d="M3.6 15.2C2.3 13.7 2.5 11.4 4.1 10.1C9.1 6.2 15.1 4.2 21 4.2C26.9 4.2 32.9 6.2 37.9 10.1C39.5 11.4 39.7 13.7 38.4 15.2L35.1 18.9C33.9 20.2 31.9 20.4 30.4 19.4L26.8 16.8C25.9 16.2 25.4 15.1 25.4 14V11.3C23.9 10.9 22.5 10.7 21 10.7C19.5 10.7 18.1 10.9 16.6 11.3V14C16.6 15.1 16.1 16.2 15.2 16.8L11.6 19.4C10.1 20.4 8.1 20.2 6.9 18.9L3.6 15.2Z"
+                              fill="#FFFFFF"
+                            />
+                          </svg>
+                        </div>
+                      </button>
+                      <span className="text-[14px] font-bold text-[#111827]">End Call</span>
+                    </div>
+
+                    {/* 6. More (Realistic 3D Pearl Dots Button) */}
+                    <div className="flex flex-col items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowAudioCallMoreMenu((prev) => !prev)}
+                        aria-label="More Call Options"
+                        className={`p-[3.5px] rounded-full transition-transform active:scale-95 cursor-pointer ${
+                          showAudioCallMoreMenu || isLoudBoost
+                            ? 'bg-gradient-to-b from-[#74B8FF] via-[#3A8CFF] to-[#1167E8] shadow-[0_12px_28px_rgba(11,115,255,0.34)]'
+                            : 'bg-gradient-to-b from-[#BDD3EE] via-[#A9C4E6] to-[#91B2DC] shadow-[0_10px_22px_rgba(135,166,206,0.32)]'
+                        }`}
+                      >
+                        <div
+                          className={`w-[76px] h-[76px] sm:w-[82px] sm:h-[82px] rounded-full border-[2.5px] border-white flex flex-col items-center justify-center gap-1.5 transition-all ${
+                            showAudioCallMoreMenu || isLoudBoost
+                              ? 'bg-gradient-to-b from-[#1D88FF] via-[#0870F2] to-[#005AD1] shadow-[inset_0_3px_6px_rgba(255,255,255,0.45)]'
+                              : 'bg-gradient-to-b from-[#EBF2FA] via-[#DCE7F5] to-[#CBD9EC] shadow-[inset_0_3px_6px_rgba(255,255,255,0.85)]'
+                          }`}
+                        >
+                          <span className="w-2.5 h-2.5 rounded-full bg-white shadow-[0_2px_4px_rgba(60,90,135,0.32)]" />
+                          <span className="w-2.5 h-2.5 rounded-full bg-white shadow-[0_2px_4px_rgba(60,90,135,0.32)]" />
+                          <span className="w-2.5 h-2.5 rounded-full bg-white shadow-[0_2px_4px_rgba(60,90,135,0.32)]" />
+                        </div>
+                      </button>
+                      <span className="text-[14px] font-bold text-[#111827]">More</span>
+                    </div>
+                  </div>
                 </div>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setIsLoudBoost(!isLoudBoost)}
-                  className={`min-h-[48px] px-2.5 py-2 rounded-2xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                    isLoudBoost
-                      ? 'bg-[#0066FF] text-white'
-                      : 'bg-[#F5F9FF] text-slate-700 hover:bg-blue-100/60'
-                  }`}
-                >
-                  <Volume2 className="w-4 h-4 shrink-0" />
-                  <span>2x Loud</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => void toggleNoiseCutCall()}
-                  className={`min-h-[48px] px-2.5 py-2 rounded-2xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                    isNoiseCut
-                      ? 'bg-[#0066FF] text-white'
-                      : 'bg-[#F5F9FF] text-slate-700 hover:bg-blue-100/60'
-                  }`}
-                >
-                  <Sliders className="w-4 h-4 shrink-0" />
-                  <span>Noise Cut</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => startVideoCall(selectedContact)}
-                  className="min-h-[48px] px-2.5 py-2 rounded-2xl bg-[#EBF3FF] hover:bg-[#D7E8FF] text-[#0066FF] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Video className="w-4 h-4 shrink-0" />
-                  <span>Video</span>
-                </button>
-              </div>
-
-              <div className="pt-4 border-t border-blue-50 grid grid-cols-3 gap-3">
-                <button
-                  type="button"
-                  onClick={() => setIsSpeakerOn(!isSpeakerOn)}
-                  className={`min-h-[52px] rounded-2xl font-bold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer ${
-                    isSpeakerOn ? 'bg-[#0055D4] text-white' : 'bg-[#F5F9FF] text-slate-700'
-                  }`}
-                >
-                  {isSpeakerOn ? <Volume2 className="w-5 h-5" /> : <VolumeX className="w-5 h-5" />}
-                  <span>Speaker</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={toggleMuteCall}
-                  className={`min-h-[52px] rounded-2xl font-bold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer ${
-                    isMuted ? 'bg-amber-500 text-white' : 'bg-[#F5F9FF] text-slate-700'
-                  }`}
-                >
-                  {isMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
-                  <span>{isMuted ? 'Muted' : 'Mute'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={endActiveCall}
-                  className="min-h-[52px] rounded-2xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <PhoneOff className="w-5 h-5" />
-                  <span>End</span>
-                </button>
-              </div>
-            </motion.div>
-          )}
+              </motion.div>
+            );
+          })()}
 
           {/* ======================================================
               ACTIVE VIDEO CALL SCREEN (FULL-SCREEN WHATSAPP / IMO STYLE)

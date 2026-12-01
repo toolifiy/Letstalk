@@ -1288,7 +1288,7 @@ function LetsTalkAppContent() {
 
   // In-call UI & WebRTC hardware toggles
   const [isMuted, setIsMuted] = useState(false);
-  const [isSpeakerOn, setIsSpeakerOn] = useState(true);
+  const [isSpeakerOn, setIsSpeakerOn] = useState(false);
   const isSpeakerOnRef = useRef<boolean>(isSpeakerOn);
   isSpeakerOnRef.current = isSpeakerOn;
   const [isLoudBoost, setIsLoudBoost] = useState(false);
@@ -2297,6 +2297,7 @@ function LetsTalkAppContent() {
     boostedStreamRef.current = null;
     setHasLocalVideoStream(false);
     setHasRemoteVideoStream(false);
+    setIsSpeakerOn(false);
     setIsLoudBoost(false);
     setShowAudioCallMoreMenu(false);
     setPipCorner('bottom-right');
@@ -2332,15 +2333,14 @@ function LetsTalkAppContent() {
       if (remoteAudioRef.current.srcObject !== remoteStreamRef.current) {
         remoteAudioRef.current.srcObject = remoteStreamRef.current;
       }
-      remoteAudioRef.current.volume = 1.0;
-      // Always keep native remoteAudioRef unmuted when speaker is ON so Android's hardware
-      // VOICE_COMMUNICATION Acoustic Echo Canceller (AEC) never loses its loudspeaker reference signal.
-      remoteAudioRef.current.muted = !isSpeakerOn;
+      // Normal call mode (isSpeakerOn === false) plays at 50% volume; Speaker ON plays at full 100% volume.
+      remoteAudioRef.current.muted = false;
+      remoteAudioRef.current.volume = isSpeakerOn ? 1.0 : 0.5;
       remoteAudioRef.current.play().catch(() => {});
     }
   }, [activeScreen, hasLocalVideoStream, hasRemoteVideoStream, isSpeakerOn, isLoudBoost, callStatus]);
 
-  // Suspend shared Web AudioContext while a live call is connected (unless 2x Loud is ON)
+  // Suspend shared Web AudioContext while a live call is connected (unless Loud Boost is ON)
   // so Android AudioFocus NEVER ducks or pumps the native WebRTC voice channel.
   useEffect(() => {
     if (
@@ -2354,8 +2354,7 @@ function LetsTalkAppContent() {
     }
   }, [activeScreen, callStatus, isLoudBoost]);
 
-  // Optional Loud Boost with brickwall post-gain limiter (source -> gain -> limiter -> destination)
-  // Prevents digital clipping / crackling ("fati hui aawaj") while OFF by default for pure hardware AEC.
+  // Sync remote audio volume (50% in normal mode, 100% when Speaker is ON) and never mute incoming voice
   useEffect(() => {
     const remoteMedia = remoteStreamRef.current;
 
@@ -2364,7 +2363,8 @@ function LetsTalkAppContent() {
         remoteGainNodeRef.current.gain.setTargetAtTime(0, audioCtxRef.current.currentTime, 0.03);
       }
       if (remoteAudioRef.current) {
-        remoteAudioRef.current.muted = !isSpeakerOn;
+        remoteAudioRef.current.muted = false;
+        remoteAudioRef.current.volume = isSpeakerOn ? 1.0 : 0.5;
       }
       return;
     }
@@ -2421,17 +2421,20 @@ function LetsTalkAppContent() {
             remoteGainNodeRef.current.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.04);
           }
           if (remoteAudioRef.current) {
-            remoteAudioRef.current.muted = !isSpeakerOn;
+            remoteAudioRef.current.muted = false;
+            remoteAudioRef.current.volume = isSpeakerOn ? 1.0 : 0.5;
           }
         })
         .catch(() => {
           if (remoteAudioRef.current) {
-            remoteAudioRef.current.muted = !isSpeakerOn;
+            remoteAudioRef.current.muted = false;
+            remoteAudioRef.current.volume = isSpeakerOn ? 1.0 : 0.5;
           }
         });
     } catch {
       if (remoteAudioRef.current) {
-        remoteAudioRef.current.muted = !isSpeakerOn;
+        remoteAudioRef.current.muted = false;
+        remoteAudioRef.current.volume = isSpeakerOn ? 1.0 : 0.5;
       }
     }
   }, [isLoudBoost, isSpeakerOn, callStatus, activeScreen]);
@@ -2941,8 +2944,8 @@ function LetsTalkAppContent() {
         setMediaNotice(null);
         // Ensure remote audio sink resumes immediately once ICE media path opens
         if (remoteAudioRef.current && remoteStreamRef.current) {
-          remoteAudioRef.current.volume = 1.0;
-          remoteAudioRef.current.muted = !isSpeakerOnRef.current;
+          remoteAudioRef.current.muted = false;
+          remoteAudioRef.current.volume = isSpeakerOnRef.current ? 1.0 : 0.5;
           remoteAudioRef.current.play().catch(() => {});
         }
       } else if (state === 'disconnected') {
@@ -2969,8 +2972,8 @@ function LetsTalkAppContent() {
           if (remoteAudioRef.current.srcObject !== remoteAudioMedia) {
             remoteAudioRef.current.srcObject = remoteAudioMedia;
           }
-          remoteAudioRef.current.volume = 1.0;
-          remoteAudioRef.current.muted = !isSpeakerOnRef.current;
+          remoteAudioRef.current.muted = false;
+          remoteAudioRef.current.volume = isSpeakerOnRef.current ? 1.0 : 0.5;
           remoteAudioRef.current.play().catch(() => {});
         };
         attachAndPlayRemoteAudio();
@@ -7913,9 +7916,8 @@ function LetsTalkAppContent() {
 
           {/* ======================================================
               ACTIVE AUDIO CALL SCREEN (REAL WEBRTC + MIC STREAM)
-              Full-screen edge-to-edge layout (hides LetsTalk top header),
-              restores Ringing • P2P Direct... & Dialing..., places Timer/Dialing beside
-              the status badge, places Network Speed on the right, and renders realistic 3D icons
+              Full-screen clean layout, aligned top status & timer bars,
+              unboxed network speed indicator below timer bar, and clean normal icons
              ====================================================== */}
           {activeScreen === 'audio-call' && (() => {
             const activeCallerCleanUname = sanitizeUsername(selectedContact.username);
@@ -7931,87 +7933,27 @@ function LetsTalkAppContent() {
                 transition={{ duration: 0.18 }}
                 className="fixed inset-0 z-[60] h-[100dvh] w-screen bg-white overflow-y-auto overflow-x-hidden select-none flex flex-col justify-between"
               >
-                {/* Full-Screen Soft Multi-Layered Silk Wave Backdrop (No thin dark blue lines) */}
-                <svg
-                  viewBox="0 0 430 900"
-                  fill="none"
-                  preserveAspectRatio="none"
-                  aria-hidden="true"
-                  className="absolute inset-0 w-full h-full pointer-events-none"
-                >
-                  <defs>
-                    <linearGradient id="fullCallTopWave1" x1="0" y1="0" x2="350" y2="300" gradientUnits="userSpaceOnUse">
-                      <stop offset="0%" stopColor="#D7ECFF" stopOpacity="0.95" />
-                      <stop offset="52%" stopColor="#EDF6FF" stopOpacity="0.72" />
-                      <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
-                    </linearGradient>
-                    <linearGradient id="fullCallTopRibbon" x1="310" y1="0" x2="0" y2="275" gradientUnits="userSpaceOnUse">
-                      <stop offset="0%" stopColor="#7AB8FF" stopOpacity="0.65" />
-                      <stop offset="55%" stopColor="#B5D9FF" stopOpacity="0.45" />
-                      <stop offset="100%" stopColor="#E6F3FF" stopOpacity="0.08" />
-                    </linearGradient>
-                    <linearGradient id="fullCallRightWave" x1="430" y1="330" x2="155" y2="850" gradientUnits="userSpaceOnUse">
-                      <stop offset="0%" stopColor="#89C2FF" stopOpacity="0.58" />
-                      <stop offset="50%" stopColor="#CCE4FF" stopOpacity="0.48" />
-                      <stop offset="100%" stopColor="#F5FAFF" stopOpacity="0.18" />
-                    </linearGradient>
-                  </defs>
-                  <path
-                    d="M0 0 H322 C258 102 120 156 0 272 Z"
-                    fill="url(#fullCallTopWave1)"
-                  />
-                  <path
-                    d="M284 0 C224 98 104 150 0 255 L0 288 C116 174 244 120 318 0 Z"
-                    fill="url(#fullCallTopRibbon)"
-                  />
-                  <path
-                    d="M430 270 C382 392 314 478 222 552 C312 544 376 496 430 432 Z"
-                    fill="url(#fullCallRightWave)"
-                  />
-                  <path
-                    d="M430 795 C352 835 285 865 218 900 H430 Z"
-                    fill="url(#fullCallRightWave)"
-                  />
-                </svg>
-
                 {/* Inner Full-Screen Container */}
-                <div className="relative z-10 w-full max-w-md mx-auto flex-1 flex flex-col justify-between px-3.5 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-                  {/* Top Bar: Strictly 1 horizontal line (`flex-nowrap items-center`) with identical 34px pill height (`h-[34px]`)
-                      Left Cluster: [1. P2P / HD Voice / Low-Data Mode Pill] + [2. Network Speed Indicator right beside it]
-                      Right Side:   [3. Dialing... / Timer Pill] */}
-                  <div className="flex items-center justify-between gap-1.5 pt-1 flex-nowrap">
-                    <div className="flex items-center gap-1.5 min-w-0 flex-nowrap">
-                      {/* 1. P2P / HD Voice / Low-Data / Ultra-Low Data Pill */}
+                <div className="relative z-10 w-full max-w-md mx-auto flex-1 flex flex-col justify-between px-4 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))]">
+                  {/* Top Header Area:
+                      Row 1: Left [Unboxed P2P / HD Voice / Low-Data Mode] and Right [Unboxed Dialing... / Timer] on the exact same horizontal line
+                      Row 2: Unboxed live Network Speed indicator directly below the right-side Dialing... / Timer */}
+                  <div className="pt-1 flex flex-col">
+                    <div className="flex items-center justify-between gap-2 flex-nowrap">
+                      {/* 1. Left Side: Unboxed P2P / HD Voice / Low-Data / Ultra-Low Data Status */}
                       <div
-                        className={`h-[34px] inline-flex items-center gap-1.5 px-2.5 sm:px-3 rounded-full border shadow-[0_3px_10px_rgba(5,150,71,0.12)] transition-colors shrink-0 ${
+                        className={`inline-flex items-center gap-1.5 transition-colors shrink-0 ${
                           callStatus === 'failed'
-                            ? 'bg-rose-50/95 border-rose-300 text-rose-700'
-                            : 'bg-gradient-to-r from-[#D2FBE1] via-[#E4FCEE] to-[#D2FBE1] border-[#6EE09B] text-[#058743]'
+                            ? 'text-rose-600'
+                            : 'text-emerald-600'
                         }`}
                       >
                         {callStatus === 'failed' ? (
-                          <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
                         ) : (
-                          <svg
-                            viewBox="0 0 24 24"
-                            className="w-3.5 h-3.5 shrink-0 drop-shadow-xs"
-                            fill="none"
-                            aria-hidden="true"
-                          >
-                            <path
-                              d="M12 2L4 5.4V11.2C4 16.55 7.41 21.54 12 22.8C16.59 21.54 20 16.55 20 11.2V5.4L12 2Z"
-                              fill="#059647"
-                            />
-                            <path
-                              d="M8.8 12.2L11 14.4L15.5 9.8"
-                              stroke="#FFFFFF"
-                              strokeWidth="2.3"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                            />
-                          </svg>
+                          <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
                         )}
-                        <span className="text-[11.5px] sm:text-[13px] leading-none font-extrabold tracking-tight whitespace-nowrap">
+                        <span className="text-xs sm:text-[13px] leading-none font-bold tracking-tight whitespace-nowrap">
                           {callStatus === 'connected'
                             ? adaptiveCallProfile === 'ultralow'
                               ? 'Connected • Ultra-Low Data'
@@ -8024,13 +7966,39 @@ function LetsTalkAppContent() {
                         </span>
                       </div>
 
-                      {/* 2. Live Network Speed Indicator (Fast / Good / Slow) directly beside P2P/HD Pill */}
+                      {/* 2. Right Side: Unboxed Dialing... / Timer aligned on the exact same horizontal line */}
+                      <div className="inline-flex items-center gap-1.5 text-slate-700 shrink-0">
+                        <svg
+                          viewBox="0 0 24 24"
+                          className="w-3.5 h-3.5 text-slate-500 shrink-0"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden="true"
+                        >
+                          <circle cx="12" cy="12" r="9" />
+                          <polyline points="12 7 12 12 15 14" />
+                        </svg>
+                        <span className="font-mono tabular-nums text-xs sm:text-[13px] leading-none font-bold tracking-tight whitespace-nowrap">
+                          {callStatus === 'connected'
+                            ? formatCallDuration(callSeconds)
+                            : callStatus === 'failed'
+                            ? 'Failed'
+                            : 'Dialing...'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* 3. Unboxed Network Speed Indicator directly below the right-side Dialing/Timer */}
+                    <div className="flex justify-end mt-1.5">
                       <div
                         aria-label={`Network status: ${networkBarConfig.label}`}
-                        className="h-[34px] inline-flex items-center gap-1.5 px-2.5 sm:px-3 rounded-full bg-white/95 border border-blue-200/90 shadow-xs shrink-0 select-none pointer-events-none"
+                        className="inline-flex items-center gap-1.5 select-none pointer-events-none"
                       >
                         <DynamicSignalBarsIcon quality={networkQuality} />
-                        <span className={`text-[11.5px] sm:text-xs leading-none font-extrabold tracking-tight whitespace-nowrap ${networkBarConfig.textClass}`}>
+                        <span className={`text-xs leading-none font-bold tracking-tight whitespace-nowrap ${networkBarConfig.textClass}`}>
                           {networkQuality === 'excellent'
                             ? 'Fast'
                             : networkQuality === 'medium'
@@ -8039,62 +8007,32 @@ function LetsTalkAppContent() {
                         </span>
                       </div>
                     </div>
-
-                    {/* 3. Right Side: Dialing... / Timer Pill aligned on the exact same horizontal center line */}
-                    <div className="h-[34px] inline-flex items-center gap-1.5 px-2.5 sm:px-3 rounded-full bg-[#F2F8FF]/95 border border-[#84B9FF] shadow-[0_3px_10px_rgba(0,102,255,0.1)] text-[#092152] shrink-0">
-                      <svg
-                        viewBox="0 0 24 24"
-                        className="w-3.5 h-3.5 text-[#0D3175] shrink-0"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2.2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
-                      >
-                        <line x1="10" y1="2" x2="14" y2="2" />
-                        <line x1="12" y1="2" x2="12" y2="5" />
-                        <line x1="18.5" y1="6" x2="20" y2="4.5" />
-                        <circle cx="12" cy="13.5" r="7.5" />
-                        <polyline points="12 9.5 12 13.5 14.5 13.5" />
-                      </svg>
-                      <span className="font-mono tabular-nums text-[11.5px] sm:text-[13px] leading-none font-extrabold tracking-tight whitespace-nowrap">
-                        {callStatus === 'connected'
-                          ? formatCallDuration(callSeconds)
-                          : callStatus === 'failed'
-                          ? 'Failed'
-                          : 'Dialing...'}
-                      </span>
-                    </div>
                   </div>
 
-                  {/* Center Stage: Double-Ring Glossy Avatar, Name, @username, 3D Equalizer Bars & Status */}
+                  {/* Center Stage: Clean Avatar, Name, @username, Equalizer Bars & Status */}
                   <div className="my-auto py-3 flex flex-col items-center text-center">
-                    {/* Double-Ring Glowing Blue Avatar */}
-                    <div className="p-[4.5px] rounded-full bg-gradient-to-b from-[#7BB7FF] via-[#4A96FF] to-[#2678F5] shadow-[0_18px_40px_rgba(0,108,255,0.26)]">
-                      <div className="p-[4px] rounded-full bg-white">
-                        {activeCallerPhotoUrl ? (
-                          <img
-                            src={activeCallerPhotoUrl}
-                            alt={selectedContact.name}
-                            referrerPolicy="no-referrer"
-                            className="w-[128px] h-[128px] sm:w-[138px] sm:h-[138px] rounded-full object-cover"
-                          />
-                        ) : (
-                          <div className="w-[128px] h-[128px] sm:w-[138px] sm:h-[138px] rounded-full bg-gradient-to-b from-[#1A85FF] via-[#056BE8] to-[#0051C4] text-white font-extrabold text-[64px] leading-none flex items-center justify-center shadow-[inset_0_3px_8px_rgba(255,255,255,0.45)]">
-                            {selectedContact.initial}
-                          </div>
-                        )}
-                      </div>
+                    <div className="p-1 rounded-full border-2 border-blue-100 bg-white shadow-sm">
+                      {activeCallerPhotoUrl ? (
+                        <img
+                          src={activeCallerPhotoUrl}
+                          alt={selectedContact.name}
+                          referrerPolicy="no-referrer"
+                          className="w-28 h-28 sm:w-32 sm:h-32 rounded-full object-cover"
+                        />
+                      ) : (
+                        <div className="w-28 h-28 sm:w-32 sm:h-32 rounded-full bg-[#0066FF] text-white font-bold text-5xl leading-none flex items-center justify-center">
+                          {selectedContact.initial}
+                        </div>
+                      )}
                     </div>
 
                     {/* Contact Display Name */}
-                    <h2 className="mt-5 text-[28px] sm:text-[31px] leading-tight font-extrabold text-[#0B1528] tracking-tight">
+                    <h2 className="mt-4 text-2xl sm:text-[28px] leading-tight font-bold text-slate-900 tracking-tight">
                       {selectedContact.name}
                     </h2>
 
                     {/* @username Subtitle */}
-                    <div className="mt-1 text-[16px] font-semibold text-[#4B6282] tracking-tight">
+                    <div className="mt-1 text-sm sm:text-base font-medium text-slate-500">
                       {formatUsername(selectedContact.username)}
                     </div>
 
@@ -8103,29 +8041,29 @@ function LetsTalkAppContent() {
                         className={`mt-2.5 px-3.5 py-1.5 rounded-2xl text-xs font-semibold max-w-sm ${
                           callStatus === 'failed'
                             ? 'bg-rose-50 text-rose-700 border border-rose-200'
-                            : 'bg-blue-50/90 text-[#0066FF] border border-blue-200'
+                            : 'bg-blue-50 text-[#0066FF] border border-blue-200'
                         }`}
                       >
                         {mediaNotice}
                       </div>
                     )}
 
-                    {/* 12 Glossy 3D Pill Voice Equalizer Bars */}
-                    <div className="mt-6 flex items-end justify-center gap-2 h-12">
+                    {/* Clean Voice Equalizer Bars */}
+                    <div className="mt-6 flex items-end justify-center gap-1.5 h-10">
                       {audioWaveHeights.map((baseHeight, i) => {
                         const liveHeight = micWaveBars[i % micWaveBars.length] ?? baseHeight;
                         const barPct = isMuted
                           ? 22
                           : callStatus === 'connected'
-                          ? Math.max(26, Math.min(100, Math.round(baseHeight * 0.52 + liveHeight * 0.48)))
+                          ? Math.max(24, Math.min(100, Math.round(baseHeight * 0.52 + liveHeight * 0.48)))
                           : baseHeight;
                         return (
                           <div
                             key={i}
-                            className={`w-[8.5px] rounded-full transition-all duration-300 ${
+                            className={`w-1.5 rounded-full transition-all duration-300 ${
                               isMuted
                                 ? 'bg-slate-300'
-                                : 'bg-gradient-to-b from-[#29D2FF] via-[#0B7EFF] to-[#004EC2] shadow-[0_4px_10px_rgba(11,126,255,0.34),inset_0_1px_2px_rgba(255,255,255,0.65)] animate-pulse'
+                                : 'bg-[#0066FF] animate-pulse'
                             }`}
                             style={{
                               height: `${barPct}%`,
@@ -8137,7 +8075,7 @@ function LetsTalkAppContent() {
                     </div>
 
                     {/* Call Sub-Status Label Below Equalizer Bars */}
-                    <div className="mt-3.5 text-[18px] font-semibold text-[#2A4778] tracking-tight">
+                    <div className="mt-3 text-base font-semibold text-slate-600">
                       {callStatus === 'connected'
                         ? isMuted
                           ? 'Microphone Muted'
@@ -8148,7 +8086,7 @@ function LetsTalkAppContent() {
                     </div>
                   </div>
 
-                  {/* Popover Tray when "More" is tapped (2x Loud & Noise Cut) */}
+                  {/* Popover Tray when "More" is tapped (Data Saver & Noise Cut) */}
                   <AnimatePresence>
                     {showAudioCallMoreMenu && (
                       <motion.div
@@ -8156,19 +8094,26 @@ function LetsTalkAppContent() {
                         animate={{ opacity: 1, y: 0, scale: 1 }}
                         exit={{ opacity: 0, y: 10, scale: 0.96 }}
                         transition={{ duration: 0.16 }}
-                        className="mb-3 mx-auto w-full max-w-xs rounded-2xl bg-white/95 backdrop-blur-md border border-blue-200 shadow-lg p-2 grid grid-cols-2 gap-2"
+                        className="mb-3 mx-auto w-full max-w-xs rounded-2xl bg-white border border-slate-200 shadow-lg p-2 grid grid-cols-2 gap-2"
                       >
                         <button
                           type="button"
-                          onClick={() => setIsLoudBoost(!isLoudBoost)}
+                          onClick={() => {
+                            const nextProfile: AdaptiveCallProfile =
+                              adaptiveCallProfile === 'lowdata' ? 'hd' : 'lowdata';
+                            setAdaptiveCallProfile(nextProfile);
+                            if (peerConnectionRef.current) {
+                              void applyAdaptiveCallProfile(peerConnectionRef.current, nextProfile);
+                            }
+                          }}
                           className={`min-h-[42px] px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                            isLoudBoost
+                            adaptiveCallProfile === 'lowdata'
                               ? 'bg-[#0066FF] text-white'
-                              : 'bg-[#F0F6FF] text-[#1E3A5F] hover:bg-blue-100'
+                              : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                           }`}
                         >
-                          <Volume2 className="w-4 h-4 shrink-0" />
-                          <span>2x Loud {isLoudBoost ? 'ON' : 'OFF'}</span>
+                          <Globe className="w-4 h-4 shrink-0" />
+                          <span>Data Saver {adaptiveCallProfile === 'lowdata' ? 'ON' : 'OFF'}</span>
                         </button>
 
                         <button
@@ -8177,7 +8122,7 @@ function LetsTalkAppContent() {
                           className={`min-h-[42px] px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
                             isNoiseCut
                               ? 'bg-[#0066FF] text-white'
-                              : 'bg-[#F0F6FF] text-[#1E3A5F] hover:bg-blue-100'
+                              : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                           }`}
                         >
                           <Sliders className="w-4 h-4 shrink-0" />
@@ -8187,220 +8132,115 @@ function LetsTalkAppContent() {
                     )}
                   </AnimatePresence>
 
-                  {/* Bottom 6 Realistic 3D Circular Controls Grid:
+                  {/* Bottom 6 Clean Normal Circular Controls Grid:
                       Row 1: Speaker | Keyboard | Video
                       Row 2: Mute    | End Call | More */}
                   <div className="grid grid-cols-3 gap-y-5 gap-x-4 pt-1">
-                    {/* 1. Speaker (Realistic 3D Loudspeaker + Sound Waves) */}
+                    {/* 1. Speaker (Unselected by default = 50% normal volume; Selected = 100% loud speaker volume) */}
                     <div className="flex flex-col items-center gap-2">
                       <button
                         type="button"
                         onClick={() => setIsSpeakerOn(!isSpeakerOn)}
                         aria-label="Toggle Speaker"
-                        className={`p-[3.5px] rounded-full transition-transform active:scale-95 cursor-pointer ${
+                        className={`w-16 h-16 sm:w-[68px] sm:h-[68px] rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
                           isSpeakerOn
-                            ? 'bg-gradient-to-b from-[#74B8FF] via-[#3A8CFF] to-[#1167E8] shadow-[0_12px_28px_rgba(11,115,255,0.34)]'
-                            : 'bg-gradient-to-b from-[#BDD3EE] via-[#A9C4E6] to-[#91B2DC] shadow-[0_10px_22px_rgba(135,166,206,0.32)]'
+                            ? 'bg-[#0066FF] text-white shadow-sm'
+                            : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
                         }`}
                       >
-                        <div
-                          className={`w-[76px] h-[76px] sm:w-[82px] sm:h-[82px] rounded-full border-[2.5px] border-white flex items-center justify-center transition-all ${
-                            isSpeakerOn
-                              ? 'bg-gradient-to-b from-[#1D88FF] via-[#0870F2] to-[#005AD1] shadow-[inset_0_3px_6px_rgba(255,255,255,0.45)]'
-                              : 'bg-gradient-to-b from-[#EBF2FA] via-[#DCE7F5] to-[#CBD9EC] shadow-[inset_0_3px_6px_rgba(255,255,255,0.85)]'
-                          }`}
-                        >
-                          <svg viewBox="0 0 36 36" className="w-10 h-10 drop-shadow-[0_2px_4px_rgba(0,40,110,0.25)]" fill="none">
-                            <path
-                              d="M6.5 14.2H11.6L18.4 8.6C19.3 7.85 20.6 8.5 20.6 9.65V26.35C20.6 27.5 19.3 28.15 18.4 27.4L11.6 21.8H6.5C5.4 21.8 4.5 20.9 4.5 19.8V16.2C4.5 15.1 5.4 14.2 6.5 14.2Z"
-                              fill="#FFFFFF"
-                            />
-                            {isSpeakerOn ? (
-                              <>
-                                <path
-                                  d="M24.5 13.2C26.2 14.6 27.2 16.2 27.2 18C27.2 19.8 26.2 21.4 24.5 22.8"
-                                  stroke="#FFFFFF"
-                                  strokeWidth="2.8"
-                                  strokeLinecap="round"
-                                />
-                                <path
-                                  d="M27.8 9.8C30.5 12.1 32 14.9 32 18C32 21.1 30.5 23.9 27.8 26.2"
-                                  stroke="#FFFFFF"
-                                  strokeWidth="2.8"
-                                  strokeLinecap="round"
-                                />
-                              </>
-                            ) : (
-                              <path
-                                d="M24.5 14.5L31 21M31 14.5L24.5 21"
-                                stroke="#526D8E"
-                                strokeWidth="2.8"
-                                strokeLinecap="round"
-                              />
-                            )}
-                          </svg>
-                        </div>
+                        <Volume2 className="w-6 h-6" />
                       </button>
-                      <span className="text-[14px] font-bold text-[#111827]">Speaker</span>
+                      <span className="text-xs sm:text-[13px] font-semibold text-slate-700">Speaker</span>
                     </div>
 
-                    {/* 2. Keyboard (Realistic 3D Metallic Slate Keypad with Crisp Embossed Keys) */}
+                    {/* 2. Keyboard */}
                     <div className="flex flex-col items-center gap-2">
                       <button
                         type="button"
                         onClick={() => openChatWithContact(selectedContact)}
                         aria-label="Open Keyboard Chat"
-                        className="p-[3.5px] rounded-full bg-gradient-to-b from-[#BDD3EE] via-[#A9C4E6] to-[#91B2DC] shadow-[0_10px_22px_rgba(135,166,206,0.32)] transition-transform active:scale-95 cursor-pointer"
+                        className="w-16 h-16 sm:w-[68px] sm:h-[68px] rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center transition-all active:scale-95 cursor-pointer"
                       >
-                        <div className="w-[76px] h-[76px] sm:w-[82px] sm:h-[82px] rounded-full border-[2.5px] border-white bg-gradient-to-b from-[#EBF2FA] via-[#DCE7F5] to-[#CBD9EC] shadow-[inset_0_3px_6px_rgba(255,255,255,0.85)] flex items-center justify-center">
-                          <svg viewBox="0 0 38 28" className="w-10 h-8 drop-shadow-[0_3px_5px_rgba(45,68,98,0.22)]" fill="none">
-                            <defs>
-                              <linearGradient id="kbBodyGrad" x1="0" y1="0" x2="0" y2="28" gradientUnits="userSpaceOnUse">
-                                <stop offset="0%" stopColor="#5C7494" />
-                                <stop offset="100%" stopColor="#3F5673" />
-                              </linearGradient>
-                            </defs>
-                            <rect x="2" y="3" width="34" height="22" rx="4.2" fill="url(#kbBodyGrad)" />
-                            {/* Row 1 Keys */}
-                            <rect x="5.5" y="6.5" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
-                            <rect x="11.2" y="6.5" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
-                            <rect x="17" y="6.5" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
-                            <rect x="22.8" y="6.5" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
-                            <rect x="28.5" y="6.5" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
-                            {/* Row 2 Keys */}
-                            <rect x="5.5" y="12" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
-                            <rect x="11.2" y="12" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
-                            <rect x="17" y="12" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
-                            <rect x="22.8" y="12" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
-                            <rect x="28.5" y="12" width="4" height="3.6" rx="0.9" fill="#F4F8FD" />
-                            {/* Row 3 Spacebar + Side Keys */}
-                            <rect x="5.5" y="17.6" width="5" height="3.8" rx="0.9" fill="#F4F8FD" />
-                            <rect x="12.2" y="17.6" width="13.6" height="3.8" rx="0.9" fill="#F4F8FD" />
-                            <rect x="27.5" y="17.6" width="5" height="3.8" rx="0.9" fill="#F4F8FD" />
-                          </svg>
-                        </div>
+                        <svg
+                          viewBox="0 0 24 24"
+                          className="w-6 h-6"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <rect x="2" y="4" width="20" height="16" rx="2" />
+                          <path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10" />
+                        </svg>
                       </button>
-                      <span className="text-[14px] font-bold text-[#111827]">Keyboard</span>
+                      <span className="text-xs sm:text-[13px] font-semibold text-slate-700">Keyboard</span>
                     </div>
 
-                    {/* 3. Video (Realistic 3D Glossy White Video Camera Icon) */}
+                    {/* 3. Video */}
                     <div className="flex flex-col items-center gap-2">
                       <button
                         type="button"
                         onClick={() => startVideoCall(selectedContact)}
                         aria-label="Switch to Video Call"
-                        className="p-[3.5px] rounded-full bg-gradient-to-b from-[#BDD3EE] via-[#A9C4E6] to-[#91B2DC] shadow-[0_10px_22px_rgba(135,166,206,0.32)] transition-transform active:scale-95 cursor-pointer"
+                        className="w-16 h-16 sm:w-[68px] sm:h-[68px] rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center transition-all active:scale-95 cursor-pointer"
                       >
-                        <div className="w-[76px] h-[76px] sm:w-[82px] sm:h-[82px] rounded-full border-[2.5px] border-white bg-gradient-to-b from-[#EBF2FA] via-[#DCE7F5] to-[#CBD9EC] shadow-[inset_0_3px_6px_rgba(255,255,255,0.85)] flex items-center justify-center">
-                          <svg viewBox="0 0 38 30" className="w-10 h-8 drop-shadow-[0_3px_6px_rgba(70,100,145,0.28)]" fill="none">
-                            <rect x="3" y="5" width="21" height="20" rx="5" fill="#FFFFFF" />
-                            <path
-                              d="M26 11.8L33.2 7.3C34.3 6.6 35.7 7.4 35.7 8.7V21.3C35.7 22.6 34.3 23.4 33.2 22.7L26 18.2V11.8Z"
-                              fill="#FFFFFF"
-                            />
-                          </svg>
-                        </div>
+                        <Video className="w-6 h-6" />
                       </button>
-                      <span className="text-[14px] font-bold text-[#111827]">Video</span>
+                      <span className="text-xs sm:text-[13px] font-semibold text-slate-700">Video</span>
                     </div>
 
-                    {/* 4. Mute (Realistic 3D Studio Capsule Microphone Icon) */}
+                    {/* 4. Mute */}
                     <div className="flex flex-col items-center gap-2">
                       <button
                         type="button"
                         onClick={toggleMuteCall}
                         aria-label={isMuted ? 'Unmute Microphone' : 'Mute Microphone'}
-                        className={`p-[3.5px] rounded-full transition-transform active:scale-95 cursor-pointer ${
+                        className={`w-16 h-16 sm:w-[68px] sm:h-[68px] rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
                           isMuted
-                            ? 'bg-gradient-to-b from-[#74B8FF] via-[#3A8CFF] to-[#1167E8] shadow-[0_12px_28px_rgba(11,115,255,0.34)]'
-                            : 'bg-gradient-to-b from-[#BDD3EE] via-[#A9C4E6] to-[#91B2DC] shadow-[0_10px_22px_rgba(135,166,206,0.32)]'
+                            ? 'bg-[#0066FF] text-white shadow-sm'
+                            : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
                         }`}
                       >
-                        <div
-                          className={`w-[76px] h-[76px] sm:w-[82px] sm:h-[82px] rounded-full border-[2.5px] border-white flex items-center justify-center transition-all ${
-                            isMuted
-                              ? 'bg-gradient-to-b from-[#1D88FF] via-[#0870F2] to-[#005AD1] shadow-[inset_0_3px_6px_rgba(255,255,255,0.45)]'
-                              : 'bg-gradient-to-b from-[#EBF2FA] via-[#DCE7F5] to-[#CBD9EC] shadow-[inset_0_3px_6px_rgba(255,255,255,0.85)]'
-                          }`}
-                        >
-                          <svg viewBox="0 0 36 38" className="w-9 h-10 drop-shadow-[0_3px_6px_rgba(70,100,145,0.28)]" fill="none">
-                            <rect x="12.5" y="4.5" width="11" height="17.5" rx="5.5" fill="#FFFFFF" />
-                            <path
-                              d="M7.5 16.8C7.5 22.4 12.2 26.8 18 26.8C23.8 26.8 28.5 22.4 28.5 16.8"
-                              stroke="#FFFFFF"
-                              strokeWidth="3.2"
-                              strokeLinecap="round"
-                            />
-                            <path
-                              d="M18 27V32.5M12.5 32.5H23.5"
-                              stroke="#FFFFFF"
-                              strokeWidth="3.2"
-                              strokeLinecap="round"
-                            />
-                            {isMuted && (
-                              <line
-                                x1="6"
-                                y1="6"
-                                x2="30"
-                                y2="31"
-                                stroke="#FFD1D1"
-                                strokeWidth="3.2"
-                                strokeLinecap="round"
-                              />
-                            )}
-                          </svg>
-                        </div>
+                        {isMuted ? (
+                          <MicOff className="w-6 h-6" />
+                        ) : (
+                          <Mic className="w-6 h-6" />
+                        )}
                       </button>
-                      <span className="text-[14px] font-bold text-[#111827]">
+                      <span className="text-xs sm:text-[13px] font-semibold text-slate-700">
                         {isMuted ? 'Muted' : 'Mute'}
                       </span>
                     </div>
 
-                    {/* 5. End Call (Realistic 3D Glossy Crimson Button with Curved White Handset) */}
+                    {/* 5. End Call */}
                     <div className="flex flex-col items-center gap-2">
                       <button
                         type="button"
                         onClick={endActiveCall}
                         aria-label="End Call"
-                        className="p-[3.5px] rounded-full bg-gradient-to-b from-[#FF9494] via-[#F95353] to-[#DF2020] shadow-[0_12px_28px_rgba(239,50,50,0.4)] transition-transform active:scale-95 cursor-pointer"
+                        className="w-16 h-16 sm:w-[68px] sm:h-[68px] rounded-full bg-rose-600 hover:bg-rose-700 text-white shadow-sm flex items-center justify-center transition-all active:scale-95 cursor-pointer"
                       >
-                        <div className="w-[76px] h-[76px] sm:w-[82px] sm:h-[82px] rounded-full border-[2.5px] border-[#FFE3E3] bg-gradient-to-b from-[#FF4747] via-[#EE2222] to-[#C81010] shadow-[inset_0_3px_8px_rgba(255,255,255,0.45)] flex items-center justify-center">
-                          <svg viewBox="0 0 42 24" className="w-11 h-7 drop-shadow-[0_3px_5px_rgba(120,0,0,0.35)]" fill="none">
-                            <path
-                              d="M3.6 15.2C2.3 13.7 2.5 11.4 4.1 10.1C9.1 6.2 15.1 4.2 21 4.2C26.9 4.2 32.9 6.2 37.9 10.1C39.5 11.4 39.7 13.7 38.4 15.2L35.1 18.9C33.9 20.2 31.9 20.4 30.4 19.4L26.8 16.8C25.9 16.2 25.4 15.1 25.4 14V11.3C23.9 10.9 22.5 10.7 21 10.7C19.5 10.7 18.1 10.9 16.6 11.3V14C16.6 15.1 16.1 16.2 15.2 16.8L11.6 19.4C10.1 20.4 8.1 20.2 6.9 18.9L3.6 15.2Z"
-                              fill="#FFFFFF"
-                            />
-                          </svg>
-                        </div>
+                        <PhoneOff className="w-6 h-6" />
                       </button>
-                      <span className="text-[14px] font-bold text-[#111827]">End Call</span>
+                      <span className="text-xs sm:text-[13px] font-semibold text-slate-700">End Call</span>
                     </div>
 
-                    {/* 6. More (Realistic 3D Pearl Dots Button) */}
+                    {/* 6. More */}
                     <div className="flex flex-col items-center gap-2">
                       <button
                         type="button"
                         onClick={() => setShowAudioCallMoreMenu((prev) => !prev)}
                         aria-label="More Call Options"
-                        className={`p-[3.5px] rounded-full transition-transform active:scale-95 cursor-pointer ${
-                          showAudioCallMoreMenu || isLoudBoost
-                            ? 'bg-gradient-to-b from-[#74B8FF] via-[#3A8CFF] to-[#1167E8] shadow-[0_12px_28px_rgba(11,115,255,0.34)]'
-                            : 'bg-gradient-to-b from-[#BDD3EE] via-[#A9C4E6] to-[#91B2DC] shadow-[0_10px_22px_rgba(135,166,206,0.32)]'
+                        className={`w-16 h-16 sm:w-[68px] sm:h-[68px] rounded-full flex items-center justify-center transition-all active:scale-95 cursor-pointer ${
+                          showAudioCallMoreMenu || adaptiveCallProfile === 'lowdata' || isNoiseCut
+                            ? 'bg-[#0066FF] text-white shadow-sm'
+                            : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
                         }`}
                       >
-                        <div
-                          className={`w-[76px] h-[76px] sm:w-[82px] sm:h-[82px] rounded-full border-[2.5px] border-white flex flex-col items-center justify-center gap-1.5 transition-all ${
-                            showAudioCallMoreMenu || isLoudBoost
-                              ? 'bg-gradient-to-b from-[#1D88FF] via-[#0870F2] to-[#005AD1] shadow-[inset_0_3px_6px_rgba(255,255,255,0.45)]'
-                              : 'bg-gradient-to-b from-[#EBF2FA] via-[#DCE7F5] to-[#CBD9EC] shadow-[inset_0_3px_6px_rgba(255,255,255,0.85)]'
-                          }`}
-                        >
-                          <span className="w-2.5 h-2.5 rounded-full bg-white shadow-[0_2px_4px_rgba(60,90,135,0.32)]" />
-                          <span className="w-2.5 h-2.5 rounded-full bg-white shadow-[0_2px_4px_rgba(60,90,135,0.32)]" />
-                          <span className="w-2.5 h-2.5 rounded-full bg-white shadow-[0_2px_4px_rgba(60,90,135,0.32)]" />
-                        </div>
+                        <MoreVertical className="w-6 h-6" />
                       </button>
-                      <span className="text-[14px] font-bold text-[#111827]">More</span>
+                      <span className="text-xs sm:text-[13px] font-semibold text-slate-700">More</span>
                     </div>
                   </div>
                 </div>
@@ -8596,11 +8436,7 @@ function LetsTalkAppContent() {
                               : 'bg-white/20 hover:bg-white/30 text-white'
                           }`}
                         >
-                          {isSpeakerOn ? (
-                            <Volume2 className="w-5 h-5" />
-                          ) : (
-                            <VolumeX className="w-5 h-5" />
-                          )}
+                          <Volume2 className="w-5 h-5" />
                         </div>
                         <span className="text-[11px] font-semibold text-white/90">Speaker</span>
                       </button>

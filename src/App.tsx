@@ -27,6 +27,7 @@ import {
   googleProvider,
   OperationType,
   handleFirestoreError,
+  isFirestoreQuotaError,
 } from './firebase';
 import {
   Phone,
@@ -643,6 +644,111 @@ const PINNED_CONTACTS_STORAGE_KEY = 'letstalk_pinned_contacts_v1';
 const BLOCKED_CONTACTS_STORAGE_KEY = 'letstalk_blocked_contacts_v1';
 const CHAT_THREADS_STORAGE_KEY = 'letstalk_chat_threads_v1';
 const UNREAD_CHATS_STORAGE_KEY = 'letstalk_unread_chats_v2';
+const USERNAME_UID_CACHE_STORAGE_KEY = 'letstalk_username_uid_cache_v1';
+const CACHED_CONTACTS_STORAGE_KEY = 'letstalk_cached_contacts_v1';
+const CACHED_CONTACTS_UID_STORAGE_KEY = 'letstalk_cached_contacts_uid_v1';
+const CACHED_CONTACT_PROFILES_STORAGE_KEY = 'letstalk_cached_contact_profiles_v1';
+
+interface CachedContactProfilesData {
+  photos: Record<string, string>;
+  names: Record<string, string>;
+  bios: Record<string, string>;
+  fetched: Record<string, boolean>;
+}
+
+function loadCachedContactProfiles(): CachedContactProfilesData {
+  try {
+    const raw = localStorage.getItem(CACHED_CONTACT_PROFILES_STORAGE_KEY);
+    if (!raw) return { photos: {}, names: {}, bios: {}, fetched: {} };
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      return {
+        photos: parsed.photos && typeof parsed.photos === 'object' ? parsed.photos : {},
+        names: parsed.names && typeof parsed.names === 'object' ? parsed.names : {},
+        bios: parsed.bios && typeof parsed.bios === 'object' ? parsed.bios : {},
+        fetched: parsed.fetched && typeof parsed.fetched === 'object' ? parsed.fetched : {},
+      };
+    }
+  } catch {
+    // Ignore storage read error
+  }
+  return { photos: {}, names: {}, bios: {}, fetched: {} };
+}
+
+function saveCachedContactProfiles(data: CachedContactProfilesData) {
+  try {
+    localStorage.setItem(CACHED_CONTACT_PROFILES_STORAGE_KEY, JSON.stringify(data));
+  } catch {
+    // Ignore storage quota error
+  }
+}
+
+function loadCachedContacts(): ContactItem[] {
+  try {
+    const raw = localStorage.getItem(CACHED_CONTACTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .filter((item) => item && typeof item.username === 'string')
+        .map((item) => {
+          const name = String(item.name || 'Contact');
+          const uname = sanitizeUsername(String(item.username || item.id || ''));
+          return {
+            id: String(item.id || uname),
+            name,
+            username: uname,
+            initial: name.charAt(0).toUpperCase() || 'U',
+            avatarColor: String(item.avatarColor || 'bg-[#0066FF]'),
+          };
+        })
+        .filter((item) => item.username.length >= 3);
+    }
+  } catch {
+    // Ignore storage read error
+  }
+  return [];
+}
+
+function saveCachedContacts(items: ContactItem[], ownerUid?: string | null) {
+  try {
+    localStorage.setItem(CACHED_CONTACTS_STORAGE_KEY, JSON.stringify(items));
+    if (ownerUid) {
+      localStorage.setItem(CACHED_CONTACTS_UID_STORAGE_KEY, ownerUid);
+    }
+  } catch {
+    // Ignore storage quota error
+  }
+}
+
+function loadUsernameUidCache(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(USERNAME_UID_CACHE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      const clean: Record<string, string> = {};
+      Object.entries(parsed).forEach(([k, v]) => {
+        const u = sanitizeUsername(k);
+        if (u.length >= 3 && typeof v === 'string' && v.trim().length > 0) {
+          clean[u] = v.trim();
+        }
+      });
+      return clean;
+    }
+  } catch {
+    // Ignore storage read error
+  }
+  return {};
+}
+
+function saveUsernameUidCache(map: Record<string, string>) {
+  try {
+    localStorage.setItem(USERNAME_UID_CACHE_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota error
+  }
+}
 
 interface CachedAuthProfile {
   uid: string;
@@ -1270,7 +1376,10 @@ function LetsTalkAppContent() {
     }
   });
   const [bioDraft, setBioDraft] = useState('');
-  const [contactBios, setContactBios] = useState<Record<string, string>>({});
+  const initialCachedProfilesRef = useRef<CachedContactProfilesData>(loadCachedContactProfiles());
+  const [contactBios, setContactBios] = useState<Record<string, string>>(
+    () => initialCachedProfilesRef.current.bios
+  );
   const [usernameSavedSuccess, setUsernameSavedSuccess] = useState(false);
   const [showLogoutConfirmModal, setShowLogoutConfirmModal] = useState(false);
   const [showClearHistoryConfirmModal, setShowClearHistoryConfirmModal] = useState(false);
@@ -1283,7 +1392,7 @@ function LetsTalkAppContent() {
   networkQualityRef.current = networkQuality;
 
   // Contacts & Call History state
-  const [contacts, setContacts] = useState<ContactItem[]>([]);
+  const [contacts, setContacts] = useState<ContactItem[]>(() => loadCachedContacts());
   const [callHistory, setCallHistory] = useState<CallHistoryItem[]>(() => loadCallHistory());
   const [homeHistorySearchQuery, setHomeHistorySearchQuery] = useState('');
 
@@ -1366,13 +1475,118 @@ function LetsTalkAppContent() {
   const [showDetailMenu, setShowDetailMenu] = useState(false);
   const [copiedDetailUsername, setCopiedDetailUsername] = useState(false);
   const [copiedMyUsername, setCopiedMyUsername] = useState(false);
-  const [contactPhotos, setContactPhotos] = useState<Record<string, string>>({});
-  const [contactDirectoryNames, setContactDirectoryNames] = useState<Record<string, string>>({});
+  const [contactPhotos, setContactPhotos] = useState<Record<string, string>>(
+    () => initialCachedProfilesRef.current.photos
+  );
+  const [contactDirectoryNames, setContactDirectoryNames] = useState<Record<string, string>>(
+    () => initialCachedProfilesRef.current.names
+  );
+  const fetchedProfileUsernamesRef = useRef<Set<string>>(
+    new Set(Object.keys(initialCachedProfilesRef.current.fetched))
+  );
   const [contactPresenceMap, setContactPresenceMap] = useState<
     Record<string, { isOnline: boolean; lastSeenMs: number; networkQuality?: NetworkQuality }>
   >({});
-  const [presenceClockNow, setPresenceClockNow] = useState<number>(() => Date.now());
+  const [presenceClockNow] = useState<number>(() => Date.now());
   const presenceUnsubsRef = useRef<Map<string, () => void>>(new Map());
+  const usernameUidCacheRef = useRef<Record<string, string>>(loadUsernameUidCache());
+  const lastPublishedNetQualityRef = useRef<NetworkQuality | null>(null);
+
+  // Persist contact profiles (DP, Name, Bio, fetched flag) to localStorage whenever updated so reloads use 0 reads
+  useEffect(() => {
+    const fetchedMap: Record<string, boolean> = {};
+    fetchedProfileUsernamesRef.current.forEach((u) => {
+      fetchedMap[u] = true;
+    });
+    saveCachedContactProfiles({
+      photos: contactPhotos,
+      names: contactDirectoryNames,
+      bios: contactBios,
+      fetched: fetchedMap,
+    });
+  }, [contactPhotos, contactDirectoryNames, contactBios]);
+
+  const rememberUsernameUid = (uname: string, uid?: string | null) => {
+    const clean = sanitizeUsername(uname);
+    const cleanUid = typeof uid === 'string' ? uid.trim() : '';
+    if (clean.length < 3 || !cleanUid) return;
+    if (usernameUidCacheRef.current[clean] !== cleanUid) {
+      usernameUidCacheRef.current = {
+        ...usernameUidCacheRef.current,
+        [clean]: cleanUid,
+      };
+      saveUsernameUidCache(usernameUidCacheRef.current);
+    }
+  };
+
+  const applyAndCacheContactProfile = (
+    uname: string,
+    data: {
+      uid?: unknown;
+      photoUrl?: unknown;
+      displayName?: unknown;
+      bio?: unknown;
+      isOnline?: unknown;
+      lastSeenAt?: { toMillis?: () => number } | null;
+      networkQuality?: unknown;
+    }
+  ) => {
+    const clean = sanitizeUsername(uname);
+    if (clean.length < 3) return;
+    fetchedProfileUsernamesRef.current.add(clean);
+
+    if (typeof data.uid === 'string' && data.uid) {
+      rememberUsernameUid(clean, data.uid);
+    }
+    const url = typeof data.photoUrl === 'string' ? data.photoUrl.trim() : '';
+    if (url) {
+      setContactPhotos((prev) => (prev[clean] === url ? prev : { ...prev, [clean]: url }));
+    }
+    const dirName = typeof data.displayName === 'string' ? data.displayName.trim() : '';
+    if (dirName) {
+      setContactDirectoryNames((prev) =>
+        prev[clean] === dirName ? prev : { ...prev, [clean]: dirName }
+      );
+    }
+    if (typeof data.bio === 'string') {
+      const bioStr = data.bio.trim().slice(0, 150);
+      setContactBios((prev) => (prev[clean] === bioStr ? prev : { ...prev, [clean]: bioStr }));
+    }
+    const isOnline = data.isOnline === true;
+    const lastSeenMs =
+      data.lastSeenAt && typeof data.lastSeenAt.toMillis === 'function'
+        ? data.lastSeenAt.toMillis()
+        : 0;
+    const remoteNetQual: NetworkQuality | undefined =
+      data.networkQuality === 'weak' ||
+      data.networkQuality === 'medium' ||
+      data.networkQuality === 'excellent'
+        ? data.networkQuality
+        : undefined;
+    if (isOnline || lastSeenMs > 0 || remoteNetQual) {
+      setContactPresenceMap((prev) => ({
+        ...prev,
+        [clean]: { isOnline, lastSeenMs, networkQuality: remoteNetQual },
+      }));
+    }
+  };
+
+  const resolveTargetUserUid = async (targetUsername: string): Promise<string | null> => {
+    const clean = sanitizeUsername(targetUsername);
+    if (clean.length < 3) return null;
+    const cachedUid = usernameUidCacheRef.current[clean];
+    if (cachedUid) {
+      return cachedUid;
+    }
+    const snap = await getDoc(doc(db, 'usernames', clean));
+    if (snap.exists() && snap.data()?.uid) {
+      const resolvedUid = String(snap.data().uid);
+      rememberUsernameUid(clean, resolvedUid);
+      return resolvedUid;
+    }
+    return null;
+  };
+
   const [unreadChatUsernames, setUnreadChatUsernames] = useState<Record<string, boolean>>(() =>
     loadUnreadChats()
   );
@@ -1523,6 +1737,22 @@ function LetsTalkAppContent() {
 
         setFirebaseUser(user);
 
+        // If this user's own profile is already cached in localStorage, restore instantly with 0 Firestore reads on reload!
+        const cachedSelf = loadCachedAuthProfile();
+        if (
+          cachedSelf &&
+          cachedSelf.uid === user.uid &&
+          sanitizeUsername(cachedSelf.username).length >= 3
+        ) {
+          const cleanCachedUname = sanitizeUsername(cachedSelf.username);
+          setMyUsername(cleanCachedUname);
+          if (cachedSelf.name) setMyName(cachedSelf.name);
+          if (cachedSelf.email) setUserEmail(cachedSelf.email);
+          if (cachedSelf.photoUrl) setUserPhotoUrl(cachedSelf.photoUrl);
+          rememberUsernameUid(cleanCachedUname, user.uid);
+          return;
+        }
+
         const userDocPath = `users/${user.uid}`;
         try {
           let userSnap;
@@ -1550,6 +1780,7 @@ function LetsTalkAppContent() {
               const clean = sanitizeUsername(data.username);
               setMyUsername(clean);
               localStorage.setItem(MY_USERNAME_STORAGE_KEY, clean);
+              rememberUsernameUid(clean, user.uid);
               saveCachedAuthProfile({
                 uid: user.uid,
                 email: user.email || '',
@@ -1557,7 +1788,7 @@ function LetsTalkAppContent() {
                 username: clean,
                 photoUrl: user.photoURL || null,
               });
-              // Ensure /usernames/{clean} also exists in Firestore for incoming call lookup, photo sync & online presence
+              // Ensure /usernames/{clean} exists on initial account login
               try {
                 const unameSnap = await getDoc(doc(db, 'usernames', clean));
                 const safePhotoUrl = (user.photoURL || '').slice(0, 500);
@@ -1593,11 +1824,6 @@ function LetsTalkAppContent() {
                       // Ignore storage errors
                     }
                   }
-                  updateDoc(doc(db, 'usernames', clean), {
-                    ...(safePhotoUrl ? { photoUrl: safePhotoUrl } : {}),
-                    isOnline: true,
-                    lastSeenAt: serverTimestamp(),
-                  }).catch(() => {});
                 }
               } catch {
                 // Ignore secondary username sync errors
@@ -1678,6 +1904,7 @@ function LetsTalkAppContent() {
             await batch.commit();
             setMyUsername(chosenUsername);
             localStorage.setItem(MY_USERNAME_STORAGE_KEY, chosenUsername);
+            rememberUsernameUid(chosenUsername, user.uid);
             saveCachedAuthProfile({
               uid: user.uid,
               email: user.email || '',
@@ -1685,10 +1912,6 @@ function LetsTalkAppContent() {
               username: chosenUsername,
               photoUrl: user.photoURL || null,
             });
-            const updatedSnap = await getDoc(doc(db, 'users', user.uid));
-            if (updatedSnap.exists() && updatedSnap.data().createdAt) {
-              setProfileCreatedAt(updatedSnap.data().createdAt as Timestamp);
-            }
           }
         } catch (err) {
           handleFirestoreError(err, OperationType.GET, userDocPath);
@@ -1707,18 +1930,30 @@ function LetsTalkAppContent() {
     return () => unsubscribeAuth();
   }, []);
 
-  // 2. Real-time Firestore listener for /users/{uid}/contacts
+  // 2. Read-Once Contacts Loader (/users/{uid}/contacts):
+  // If contacts for this user UID are already saved in localStorage, use localStorage directly with 0 Firestore reads on reload!
   useEffect(() => {
     if (!firebaseUser) return;
+    let cachedUid = '';
+    try {
+      cachedUid = localStorage.getItem(CACHED_CONTACTS_UID_STORAGE_KEY) || '';
+    } catch {
+      // Ignore storage read error
+    }
+    if (cachedUid === firebaseUser.uid) {
+      return;
+    }
+
+    let cancelled = false;
     const contactsPath = `users/${firebaseUser.uid}/contacts`;
     const contactsQuery = query(
       collection(db, 'users', firebaseUser.uid, 'contacts'),
       where('ownerId', '==', firebaseUser.uid)
     );
 
-    const unsubscribeContacts = onSnapshot(
-      contactsQuery,
-      (snapshot) => {
+    getDocs(contactsQuery)
+      .then((snapshot) => {
+        if (cancelled) return;
         const loaded: ContactItem[] = snapshot.docs.map((docSnap) => {
           const d = docSnap.data();
           const name = String(d.name || 'Contact');
@@ -1731,85 +1966,77 @@ function LetsTalkAppContent() {
           };
         });
         setContacts(loaded);
-      },
-      (err) => {
+        saveCachedContacts(loaded, firebaseUser.uid);
+      })
+      .catch((err) => {
         handleFirestoreError(err, OperationType.LIST, contactsPath);
-      }
-    );
+      });
 
-    return () => unsubscribeContacts();
+    return () => {
+      cancelled = true;
+    };
   }, [firebaseUser]);
 
-  // 2b. Real-time Firestore listener on /usernames/{username} for live profile photo & Instagram-style Online dot
+  // 2b. Read-Once Contact Profile Cache + On-Demand Live Listener:
+  // - Any newly added contact not yet in localStorage is fetched ONCE with getDoc and saved permanently to localStorage (0 reads on future reloads!)
+  // - Live onSnapshot listener is attached ONLY to the single user currently in an active Audio/Video Call or open in Profile Detail
   useEffect(() => {
-    const trackedUsernames = new Set<string>(
+    const allKnownUsernames = new Set<string>(
       [
         ...contacts.map((c) => sanitizeUsername(c.username)),
-        ...callHistory.map((h) => sanitizeUsername(h.username)),
-        ...Object.keys(chatThreads).map((u) => sanitizeUsername(u)),
         ...Object.keys(chatRoomPreviews).map((u) => sanitizeUsername(u)),
         ...Object.keys(unreadChatUsernames).map((u) => sanitizeUsername(u)),
         detailContactUsername ? sanitizeUsername(detailContactUsername) : '',
         activeChatContact ? sanitizeUsername(activeChatContact.username) : '',
-        walkiePartner ? sanitizeUsername(walkiePartner.username) : '',
         selectedContact ? sanitizeUsername(selectedContact.username) : '',
-      ].filter((u) => u.length >= 3)
+      ].filter((u) => u.length >= 3 && u !== sanitizeUsername(myUsername))
     );
+
+    // 1. Read-Once fetch ONLY for brand-new contacts never cached in localStorage yet
+    allKnownUsernames.forEach((uname) => {
+      if (fetchedProfileUsernamesRef.current.has(uname)) return;
+      fetchedProfileUsernamesRef.current.add(uname);
+      getDoc(doc(db, 'usernames', uname))
+        .then((snap) => {
+          if (snap.exists()) {
+            applyAndCacheContactProfile(uname, snap.data());
+          }
+        })
+        .catch(() => {
+          fetchedProfileUsernamesRef.current.delete(uname);
+        });
+    });
+
+    // 2. Attach live onSnapshot ONLY to the 1 user currently in an active Call or open in Contact Profile Detail
+    const liveWatchedUsernames = new Set<string>();
+    if (detailContactUsername && sanitizeUsername(detailContactUsername).length >= 3) {
+      liveWatchedUsernames.add(sanitizeUsername(detailContactUsername));
+    }
+    if (
+      (activeScreen === 'audio-call' || activeScreen === 'video-call') &&
+      selectedContact &&
+      sanitizeUsername(selectedContact.username).length >= 3
+    ) {
+      liveWatchedUsernames.add(sanitizeUsername(selectedContact.username));
+    }
 
     const activeMap = presenceUnsubsRef.current;
 
-    // Unsubscribe from usernames no longer tracked
     Array.from(activeMap.keys()).forEach((uname) => {
-      if (!trackedUsernames.has(uname)) {
+      if (!liveWatchedUsernames.has(uname)) {
         const unsub = activeMap.get(uname);
         if (unsub) unsub();
         activeMap.delete(uname);
       }
     });
 
-    // Subscribe to newly tracked usernames for live photoUrl + displayName + isOnline + lastSeenAt
-    trackedUsernames.forEach((uname) => {
+    liveWatchedUsernames.forEach((uname) => {
       if (activeMap.has(uname)) return;
       const unsub = onSnapshot(
         doc(db, 'usernames', uname),
         (snap) => {
-          if (!snap.exists()) {
-            setContactPresenceMap((prev) => ({
-              ...prev,
-              [uname]: { isOnline: false, lastSeenMs: 0 },
-            }));
-            return;
-          }
-          const data = snap.data();
-          const url = String(data?.photoUrl || '').trim();
-          if (url) {
-            setContactPhotos((prev) => (prev[uname] === url ? prev : { ...prev, [uname]: url }));
-          }
-          const dirName = String(data?.displayName || '').trim();
-          if (dirName) {
-            setContactDirectoryNames((prev) =>
-              prev[uname] === dirName ? prev : { ...prev, [uname]: dirName }
-            );
-          }
-          if (typeof data?.bio === 'string') {
-            const bioStr = data.bio.trim().slice(0, 150);
-            setContactBios((prev) => (prev[uname] === bioStr ? prev : { ...prev, [uname]: bioStr }));
-          }
-          const isOnline = data?.isOnline === true;
-          const lastSeenMs =
-            data?.lastSeenAt && typeof data.lastSeenAt.toMillis === 'function'
-              ? data.lastSeenAt.toMillis()
-              : 0;
-          const remoteNetQual: NetworkQuality | undefined =
-            data?.networkQuality === 'weak' ||
-            data?.networkQuality === 'medium' ||
-            data?.networkQuality === 'excellent'
-              ? data.networkQuality
-              : undefined;
-          setContactPresenceMap((prev) => ({
-            ...prev,
-            [uname]: { isOnline, lastSeenMs, networkQuality: remoteNetQual },
-          }));
+          if (!snap.exists()) return;
+          applyAndCacheContactProfile(uname, snap.data());
         },
         () => {}
       );
@@ -1817,17 +2044,16 @@ function LetsTalkAppContent() {
     });
   }, [
     contacts,
-    callHistory,
-    chatThreads,
     chatRoomPreviews,
     unreadChatUsernames,
     detailContactUsername,
     activeChatContact,
-    walkiePartner,
     selectedContact,
+    activeScreen,
+    myUsername,
   ]);
 
-  // Clean up all username presence listeners on unmount
+  // Clean up all username listeners on unmount
   useEffect(() => {
     const activeMap = presenceUnsubsRef.current;
     return () => {
@@ -1836,79 +2062,19 @@ function LetsTalkAppContent() {
     };
   }, []);
 
-  // 2c. Live Online Presence & Network Quality Heartbeat for the signed-in user on /usernames/{myUsername}
-  useEffect(() => {
-    const cleanMyUname = sanitizeUsername(myUsername);
-    if (!firebaseUser || cleanMyUname.length < 3) return;
-
-    const userClaimRef = doc(db, 'usernames', cleanMyUname);
-    const publishPresence = (online: boolean) => {
-      if (!auth.currentUser || auth.currentUser.uid !== firebaseUser.uid) return;
-      updateDoc(userClaimRef, {
-        isOnline: online,
-        lastSeenAt: serverTimestamp(),
-        networkQuality: networkQualityRef.current,
-      }).catch(() => {});
-    };
-
-    if (document.visibilityState === 'visible' && navigator.onLine !== false) {
-      publishPresence(true);
-    }
-
-    const heartbeatId = window.setInterval(() => {
-      setPresenceClockNow(Date.now());
-      if (document.visibilityState === 'visible' && navigator.onLine !== false) {
-        publishPresence(true);
-      }
-    }, 35000);
-
-    const clockTickId = window.setInterval(() => {
-      setPresenceClockNow(Date.now());
-    }, 15000);
-
-    const handleVisibilityChange = () => {
-      setPresenceClockNow(Date.now());
-      if (document.visibilityState === 'visible') {
-        publishPresence(true);
-      } else {
-        publishPresence(false);
-      }
-    };
-
-    const handlePageHide = () => {
-      publishPresence(false);
-    };
-
-    const handleOnline = () => {
-      if (document.visibilityState === 'visible') {
-        publishPresence(true);
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('pagehide', handlePageHide);
-    window.addEventListener('beforeunload', handlePageHide);
-    window.addEventListener('online', handleOnline);
-
-    return () => {
-      window.clearInterval(heartbeatId);
-      window.clearInterval(clockTickId);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('pagehide', handlePageHide);
-      window.removeEventListener('beforeunload', handlePageHide);
-      window.removeEventListener('online', handleOnline);
-    };
-  }, [firebaseUser, myUsername]);
-
   const isUsernameOnline = (username: string): boolean => {
     const clean = sanitizeUsername(username);
     if (!clean) return false;
     if (clean === sanitizeUsername(myUsername)) {
       return isGoogleConnected;
     }
+    const peer = chatP2PPeersRef.current.get(clean);
+    if (peer?.dc?.readyState === 'open') {
+      return true;
+    }
     const presence = contactPresenceMap[clean];
     if (!presence || !presence.isOnline || presence.lastSeenMs <= 0) return false;
-    return presenceClockNow - presence.lastSeenMs < 95000;
+    return presenceClockNow - presence.lastSeenMs < 420000;
   };
 
   // 3. Live Cloud check on `/usernames/{cleanDraft}` whenever typing in the Claim Modal
@@ -1973,6 +2139,7 @@ function LetsTalkAppContent() {
         if (cancelled) return;
         if (snap.exists()) {
           const data = snap.data();
+          applyAndCacheContactProfile(cleanAddQuery, data);
           setCloudSearchedUser({
             username: cleanAddQuery,
             name: String(data.displayName || formatDisplayNameFromUsername(cleanAddQuery)),
@@ -2020,22 +2187,10 @@ function LetsTalkAppContent() {
         if (cancelled) return;
         if (snap.exists()) {
           const data = snap.data();
-          const url = String(data?.photoUrl || '').trim();
-          if (url) {
-            setContactPhotos((prev) =>
-              prev[cleanChatSearchQuery] === url ? prev : { ...prev, [cleanChatSearchQuery]: url }
-            );
-          }
+          applyAndCacheContactProfile(cleanChatSearchQuery, data);
           const dirName = String(
             data?.displayName || formatDisplayNameFromUsername(cleanChatSearchQuery)
           ).trim();
-          if (dirName) {
-            setContactDirectoryNames((prev) =>
-              prev[cleanChatSearchQuery] === dirName
-                ? prev
-                : { ...prev, [cleanChatSearchQuery]: dirName }
-            );
-          }
           setChatCloudSearchedUser({
             username: cleanChatSearchQuery,
             name: dirName || formatDisplayNameFromUsername(cleanChatSearchQuery),
@@ -2109,16 +2264,20 @@ function LetsTalkAppContent() {
     };
   }, []);
 
-  // Sync live networkQuality changes to /usernames/{myUsername} in real time so any caller sees exact matching signal bars
+  // Sync live networkQuality changes to /usernames/{myUsername} ONLY during an active Audio/Video Call
+  // so idle tabs never waste daily Firestore read/write quota
   useEffect(() => {
+    if (activeScreen !== 'audio-call' && activeScreen !== 'video-call') return;
     const cleanMyUname = sanitizeUsername(myUsername);
     if (!firebaseUser || cleanMyUname.length < 3) return;
     if (!auth.currentUser || auth.currentUser.uid !== firebaseUser.uid) return;
+    if (lastPublishedNetQualityRef.current === networkQuality) return;
+    lastPublishedNetQualityRef.current = networkQuality;
     updateDoc(doc(db, 'usernames', cleanMyUname), {
       networkQuality,
       lastSeenAt: serverTimestamp(),
     }).catch(() => {});
-  }, [networkQuality, firebaseUser, myUsername]);
+  }, [networkQuality, firebaseUser, myUsername, activeScreen]);
 
   const playTapSound = (_freq1 = 770, _freq2 = 1336) => {
     // UI tap/click sound disabled per user preference
@@ -2304,6 +2463,7 @@ function LetsTalkAppContent() {
     clearCachedAuthProfile();
     try {
       localStorage.removeItem(MY_USERNAME_STORAGE_KEY);
+      localStorage.removeItem(CACHED_CONTACTS_UID_STORAGE_KEY);
     } catch {
       // Ignore storage errors
     }
@@ -2440,6 +2600,37 @@ function LetsTalkAppContent() {
       }
 
       await batch.commit();
+
+      // Immediately push the profile change (Name, Bio, Photo) to all active P2P peers
+      // and known chat rooms so contacts update their localStorage cache in real time with 0 polling!
+      const profileSyncObj = {
+        u: cleanDraft,
+        n: trimmedName,
+        b: trimmedBio,
+        p: (userPhotoUrl || firebaseUser.photoURL || '').slice(0, 350),
+        uid: firebaseUser.uid,
+      };
+      chatP2PPeersRef.current.forEach((peer) => {
+        if (peer.dc && peer.dc.readyState === 'open') {
+          try {
+            peer.dc.send(
+              JSON.stringify({
+                type: 'chat_profile_sync',
+                profile: profileSyncObj,
+              })
+            );
+          } catch {
+            // Ignore P2P send error
+          }
+        }
+      });
+      const encodedProfileMarker = `__LT_PROFILE__:${JSON.stringify(profileSyncObj)}`.slice(0, 900);
+      knownChatRoomIdsRef.current.forEach((roomId) => {
+        updateDoc(doc(db, 'chats', roomId), {
+          lastMessageText: encodedProfileMarker,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      });
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `usernames/${cleanDraft}`);
     } finally {
@@ -2999,7 +3190,8 @@ function LetsTalkAppContent() {
 
     const incomingCallsQuery = query(
       collection(db, 'calls'),
-      where('calleeUid', '==', firebaseUser.uid)
+      where('calleeUid', '==', firebaseUser.uid),
+      where('status', '==', 'ringing')
     );
 
     const unsub = onSnapshot(
@@ -3008,11 +3200,14 @@ function LetsTalkAppContent() {
         snap.docChanges().forEach((change) => {
           const callId = change.doc.id;
           const data = change.doc.data();
+          if (data.callerUsername && data.callerUid) {
+            rememberUsernameUid(String(data.callerUsername), String(data.callerUid));
+          }
 
           // If caller cancelled/ended the call while it was ringing on receiver's screen
           if (
-            (change.type === 'modified' || change.type === 'removed') &&
-            (data.status === 'ended' || data.status === 'declined')
+            change.type === 'removed' ||
+            (change.type === 'modified' && (data.status === 'ended' || data.status === 'declined'))
           ) {
             handledCallIdsRef.current.add(callId);
             setIncomingCallPayload((prev) => {
@@ -3083,7 +3278,9 @@ function LetsTalkAppContent() {
         isInitialSnapshot = false;
       },
       (err) => {
-        console.error('Incoming call listener error:', err);
+        if (!isFirestoreQuotaError(err)) {
+          console.warn('Incoming call listener warning:', err);
+        }
       }
     );
 
@@ -3370,8 +3567,7 @@ function LetsTalkAppContent() {
     }
 
     try {
-      const calleeSnap = await getDoc(doc(db, 'usernames', targetUsername));
-      const calleeUid = calleeSnap.exists() ? (calleeSnap.data()?.uid as string) : null;
+      const calleeUid = await resolveTargetUserUid(targetUsername);
 
       if (!calleeUid) {
         setCallStatus('failed');
@@ -3426,7 +3622,29 @@ function LetsTalkAppContent() {
       } catch {
         await pc.setLocalDescription(offer);
       }
+
+      // Bundle initial host/STUN ICE candidates directly into offerSdp (wait up to 350ms)
+      // so the call connects in ~2 Firestore reads instead of 25+ separate candidate documents
+      if (pc.iceGatheringState !== 'complete') {
+        await new Promise<void>((resolve) => {
+          const timer = window.setTimeout(() => {
+            pc.removeEventListener('icegatheringstatechange', check);
+            resolve();
+          }, 350);
+          const check = () => {
+            if (pc.iceGatheringState === 'complete') {
+              window.clearTimeout(timer);
+              pc.removeEventListener('icegatheringstatechange', check);
+              resolve();
+            }
+          };
+          pc.addEventListener('icegatheringstatechange', check);
+        });
+      }
+
       const finalOfferSdp = pc.localDescription?.sdp || offer.sdp || '';
+      // Any candidates gathered during the 350ms window are already inside finalOfferSdp
+      outgoingIceQueueRef.current = [];
 
       const safeCallerUsername =
         sanitizeUsername(myUsername).length >= 3
@@ -3453,7 +3671,7 @@ function LetsTalkAppContent() {
         updatedAt: serverTimestamp(),
       });
 
-      // Now that /calls/{callId} exists in Firestore, flush all queued local ICE candidates
+      // Now that /calls/{callId} exists in Firestore, flush any late trickle ICE candidates
       isCallDocReadyRef.current = true;
       const queuedOutgoing = [...outgoingIceQueueRef.current];
       outgoingIceQueueRef.current = [];
@@ -3502,7 +3720,9 @@ function LetsTalkAppContent() {
           }
         },
         (err) => {
-          console.error('Outgoing call status listener error:', err);
+          if (!isFirestoreQuotaError(err)) {
+            console.warn('Outgoing call status listener warning:', err);
+          }
           setMediaNotice('Call connection interrupted. Please try again.');
         }
       );
@@ -3512,30 +3732,40 @@ function LetsTalkAppContent() {
         collection(db, 'calls', callId, 'candidates'),
         where('callerUid', '==', firebaseUser.uid)
       );
-      candidatesUnsubRef.current = onSnapshot(candsQuery, (snap) => {
-        snap.docChanges().forEach((change) => {
-          if (change.type === 'added') {
-            const cData = change.doc.data();
-            if (cData.senderUid !== firebaseUser.uid && cData.candidate) {
-              const candInit: RTCIceCandidateInit = {
-                candidate: cData.candidate,
-                sdpMid: cData.sdpMid || null,
-                sdpMLineIndex: cData.sdpMLineIndex ?? 0,
-              };
-              if (isRemoteDescSetRef.current && pc.remoteDescription && pc.remoteDescription.type) {
-                pc.addIceCandidate(new RTCIceCandidate(candInit)).catch(() => {});
-              } else {
-                pendingRemoteCandidatesRef.current.push(candInit);
+      candidatesUnsubRef.current = onSnapshot(
+        candsQuery,
+        (snap) => {
+          snap.docChanges().forEach((change) => {
+            if (change.type === 'added') {
+              const cData = change.doc.data();
+              if (cData.senderUid !== firebaseUser.uid && cData.candidate) {
+                const candInit: RTCIceCandidateInit = {
+                  candidate: cData.candidate,
+                  sdpMid: cData.sdpMid || null,
+                  sdpMLineIndex: cData.sdpMLineIndex ?? 0,
+                };
+                if (isRemoteDescSetRef.current && pc.remoteDescription && pc.remoteDescription.type) {
+                  pc.addIceCandidate(new RTCIceCandidate(candInit)).catch(() => {});
+                } else {
+                  pendingRemoteCandidatesRef.current.push(candInit);
+                }
               }
             }
-          }
-        });
-      });
+          });
+        },
+        () => {}
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to send call signal';
-      console.error('initiateWebRTCCall failed:', err);
+      if (!isFirestoreQuotaError(err)) {
+        console.warn('initiateWebRTCCall warning:', err);
+      }
       setCallStatus('failed');
-      setMediaNotice(`Call failed: ${msg}`);
+      setMediaNotice(
+        isFirestoreQuotaError(err)
+          ? 'Daily free Firebase read quota reached for today. Quota resets automatically at daily reset, or upgrade your Firebase plan.'
+          : `Call failed: ${msg}`
+      );
     }
   };
 
@@ -3560,51 +3790,59 @@ function LetsTalkAppContent() {
     setCallSeconds(0);
     setActiveScreen(payload.callType === 'video' ? 'video-call' : 'audio-call');
 
-    isCallDocReadyRef.current = true;
+    isCallDocReadyRef.current = false;
     isRemoteDescSetRef.current = false;
     outgoingIceQueueRef.current = [];
     pendingRemoteCandidatesRef.current = [];
 
     // Listen for call termination by caller immediately (even during mic permission prompt)
-    callDocUnsubRef.current = onSnapshot(doc(db, 'calls', payload.callId), (snap) => {
-      if (!snap.exists()) return;
-      const data = snap.data();
-      if (data.status === 'ended' || data.status === 'declined') {
-        cleanupCallResources();
-        setActiveScreen('main');
-      }
-    });
+    callDocUnsubRef.current = onSnapshot(
+      doc(db, 'calls', payload.callId),
+      (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data();
+        if (data.status === 'ended' || data.status === 'declined') {
+          cleanupCallResources();
+          setActiveScreen('main');
+        }
+      },
+      () => {}
+    );
 
     // Subscribe to Caller's ICE candidates in parallel with mic acquisition so zero candidates wait!
     const candsQuery = query(
       collection(db, 'calls', payload.callId, 'candidates'),
       where('calleeUid', '==', firebaseUser.uid)
     );
-    candidatesUnsubRef.current = onSnapshot(candsQuery, (snap) => {
-      snap.docChanges().forEach((change) => {
-        if (change.type === 'added') {
-          const cData = change.doc.data();
-          if (cData.senderUid !== firebaseUser.uid && cData.candidate) {
-            const candInit: RTCIceCandidateInit = {
-              candidate: cData.candidate,
-              sdpMid: cData.sdpMid || null,
-              sdpMLineIndex: cData.sdpMLineIndex ?? 0,
-            };
-            const activePc = peerConnectionRef.current;
-            if (
-              isRemoteDescSetRef.current &&
-              activePc &&
-              activePc.remoteDescription &&
-              activePc.remoteDescription.type
-            ) {
-              activePc.addIceCandidate(new RTCIceCandidate(candInit)).catch(() => {});
-            } else {
-              pendingRemoteCandidatesRef.current.push(candInit);
+    candidatesUnsubRef.current = onSnapshot(
+      candsQuery,
+      (snap) => {
+        snap.docChanges().forEach((change) => {
+          if (change.type === 'added') {
+            const cData = change.doc.data();
+            if (cData.senderUid !== firebaseUser.uid && cData.candidate) {
+              const candInit: RTCIceCandidateInit = {
+                candidate: cData.candidate,
+                sdpMid: cData.sdpMid || null,
+                sdpMLineIndex: cData.sdpMLineIndex ?? 0,
+              };
+              const activePc = peerConnectionRef.current;
+              if (
+                isRemoteDescSetRef.current &&
+                activePc &&
+                activePc.remoteDescription &&
+                activePc.remoteDescription.type
+              ) {
+                activePc.addIceCandidate(new RTCIceCandidate(candInit)).catch(() => {});
+              } else {
+                pendingRemoteCandidatesRef.current.push(candInit);
+              }
             }
           }
-        }
-      });
-    });
+        });
+      },
+      () => {}
+    );
 
     const localStream = await acquireMediaStream(payload.callType);
 
@@ -3630,7 +3868,28 @@ function LetsTalkAppContent() {
       } catch {
         await pc.setLocalDescription(answer);
       }
+
+      // Bundle initial host/STUN ICE candidates directly into answerSdp (wait up to 350ms)
+      if (pc.iceGatheringState !== 'complete') {
+        await new Promise<void>((resolve) => {
+          const timer = window.setTimeout(() => {
+            pc.removeEventListener('icegatheringstatechange', check);
+            resolve();
+          }, 350);
+          const check = () => {
+            if (pc.iceGatheringState === 'complete') {
+              window.clearTimeout(timer);
+              pc.removeEventListener('icegatheringstatechange', check);
+              resolve();
+            }
+          };
+          pc.addEventListener('icegatheringstatechange', check);
+        });
+      }
+
       const finalAnswerSdp = pc.localDescription?.sdp || answer.sdp || '';
+      outgoingIceQueueRef.current = [];
+      isCallDocReadyRef.current = true;
 
       await updateDoc(doc(db, 'calls', payload.callId), {
         status: 'connected',
@@ -3639,7 +3898,9 @@ function LetsTalkAppContent() {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to answer call';
-      console.error('answerIncomingCall failed:', err);
+      if (!isFirestoreQuotaError(err)) {
+        console.warn('answerIncomingCall warning:', err);
+      }
       setMediaNotice(`Answer failed: ${msg}`);
     }
   };
@@ -4064,9 +4325,64 @@ function LetsTalkAppContent() {
     return { kind: 'message', text: rawText };
   };
 
-  // WhatsApp-style Relay-and-Delete helper:
-  // Saves incoming relayed messages (or applies reactions / both-sides unsend) permanently to this device's localStorage,
-  // then immediately deletes the delivered relay envelopes from Firestore so server storage stays near zero.
+  // Global WebRTC P2P Chat DataChannel state across the entire app (works regardless of which tab/screen the user is viewing)
+  const chatP2PPeersRef = useRef<
+    Map<
+      string,
+      {
+        pc: RTCPeerConnection;
+        dc: RTCDataChannel | null;
+        roomId: string;
+        partnerUsername: string;
+        nonce: string;
+        createdAtMs: number;
+      }
+    >
+  >(new Map());
+  const chatP2PPendingAcksRef = useRef<Map<string, () => void>>(new Map());
+  const chatP2PHandledNoncesRef = useRef<Set<string>>(new Set());
+  const knownChatRoomIdsRef = useRef<Set<string>>(new Set());
+
+  // Compact a DataChannel-only SDP with bundled ICE candidates so it always fits well under the 4000-char Firestore rule limit (< 2KB = 1 Read Unit)
+  const compactDataChannelSdp = (rawSdp: string): string => {
+    const lines = rawSdp.split(/\r?\n/);
+    const out: string[] = [];
+    let candCount = 0;
+    for (const line of lines) {
+      if (!line) continue;
+      if (line.startsWith('a=candidate:')) {
+        if (candCount < 10) {
+          out.push(line);
+          candCount += 1;
+        }
+      } else {
+        out.push(line);
+      }
+    }
+    return `${out.join('\r\n')}\r\n`;
+  };
+
+  const waitBriefIceGathering = (pc: RTCPeerConnection, timeoutMs = 320): Promise<void> => {
+    if (pc.iceGatheringState === 'complete') return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(() => {
+        pc.removeEventListener('icegatheringstatechange', check);
+        resolve();
+      }, timeoutMs);
+      const check = () => {
+        if (pc.iceGatheringState === 'complete') {
+          window.clearTimeout(timer);
+          pc.removeEventListener('icegatheringstatechange', check);
+          resolve();
+        }
+      };
+      pc.addEventListener('icegatheringstatechange', check);
+    });
+  };
+
+  // WhatsApp-style Relay-and-Delete helper (also used directly by P2P DataChannel with skipFirestoreDelete = true):
+  // Saves incoming messages (or applies reactions / both-sides unsend) permanently to this device's localStorage,
+  // then immediately deletes delivered Firestore relay envelopes so server storage stays near zero.
   const ingestAndPurgeRelayedMessages = (
     roomId: string,
     partnerUsername: string,
@@ -4076,7 +4392,8 @@ function LetsTalkAppContent() {
       senderUid: string;
       text: string;
       time: string;
-    }>
+    }>,
+    skipFirestoreDelete = false
   ) => {
     if (!firebaseUser || !partnerUsername || relayedDocs.length === 0) return;
 
@@ -4174,6 +4491,8 @@ function LetsTalkAppContent() {
       });
     }
 
+    if (skipFirestoreDelete) return;
+
     // Only the recipient deletes delivered relay messages from Firestore
     const incomingToPurge = relayedDocs.filter(
       (m) => m.senderUid !== firebaseUser.uid && !deliveredRelayIdsRef.current.has(m.id)
@@ -4190,9 +4509,421 @@ function LetsTalkAppContent() {
     }
   };
 
-  // Background WhatsApp-style inbox drainer + real-time message listener for ALL rooms (contacts + unsaved strangers):
-  // Whenever anyone messages our @username (even if we haven't saved them in contacts), pull undelivered
-  // messages in real time into this device's localStorage so their chat appears immediately in our Chat section!
+  // Bind incoming/outgoing handlers on a Chat WebRTC P2P DataChannel
+  const bindChatP2PDataChannel = (
+    dc: RTCDataChannel,
+    roomId: string,
+    partnerUsername: string
+  ) => {
+    const cleanPartner = sanitizeUsername(partnerUsername);
+    const existingEntry = chatP2PPeersRef.current.get(cleanPartner);
+    if (existingEntry) {
+      existingEntry.dc = dc;
+    }
+
+    dc.onmessage = (event) => {
+      try {
+        const parsed = JSON.parse(String(event.data || '{}'));
+        if (!parsed || typeof parsed !== 'object') return;
+
+        if (parsed.type === 'chat_ack' && typeof parsed.id === 'string') {
+          const resolveAck = chatP2PPendingAcksRef.current.get(parsed.id);
+          if (resolveAck) {
+            chatP2PPendingAcksRef.current.delete(parsed.id);
+            resolveAck();
+          }
+          return;
+        }
+
+        if (parsed.type === 'chat_profile_sync' && parsed.profile && typeof parsed.profile === 'object') {
+          const prof = parsed.profile as {
+            u?: string;
+            n?: string;
+            b?: string;
+            p?: string;
+            uid?: string;
+          };
+          const targetUname = sanitizeUsername(prof.u || cleanPartner);
+          if (targetUname) {
+            applyAndCacheContactProfile(targetUname, {
+              uid: prof.uid,
+              displayName: prof.n,
+              bio: prof.b,
+              photoUrl: prof.p,
+            });
+          }
+          return;
+        }
+
+        if (parsed.type === 'chat_vanish_toggle' && typeof parsed.id === 'string') {
+          try {
+            dc.send(JSON.stringify({ type: 'chat_ack', id: parsed.id }));
+          } catch {
+            // Ignore ACK send error
+          }
+          if (activeChatRoomMetaRef.current?.roomId === roomId) {
+            const nextVanish = Boolean(parsed.vanishMode);
+            setIsVanishMode((prev) => {
+              if (prev && !nextVanish) {
+                setVanishMessages([]);
+                vanishMessageIdsRef.current = [];
+              }
+              return nextVanish;
+            });
+          }
+          return;
+        }
+
+        if (parsed.type === 'chat_packet' && typeof parsed.id === 'string') {
+          try {
+            dc.send(JSON.stringify({ type: 'chat_ack', id: parsed.id }));
+          } catch {
+            // Ignore ACK send error
+          }
+
+          const packetId = String(parsed.id);
+          const senderUid = String(parsed.senderUid || '');
+          const rawText = String(parsed.text || '');
+          const formattedTime = formatTimeWithAmPm(String(parsed.time || ''));
+          const packetVanish = parsed.isVanish === true;
+
+          if (packetVanish) {
+            const decoded = decodeRelayedChatPayload(rawText);
+            if (decoded.kind === 'message') {
+              setVanishMessages((prev) => {
+                if (prev.some((m) => m.id === packetId)) return prev;
+                return [
+                  ...prev,
+                  {
+                    id: packetId,
+                    sender: 'them',
+                    text: decoded.text,
+                    time: formattedTime,
+                    ...(decoded.replyTo ? { replyTo: decoded.replyTo } : {}),
+                  },
+                ];
+              });
+            } else {
+              ingestAndPurgeRelayedMessages(
+                roomId,
+                cleanPartner,
+                [
+                  {
+                    id: packetId,
+                    sender: 'them',
+                    senderUid,
+                    text: rawText,
+                    time: formattedTime,
+                  },
+                ],
+                true
+              );
+            }
+          } else {
+            ingestAndPurgeRelayedMessages(
+              roomId,
+              cleanPartner,
+              [
+                {
+                  id: packetId,
+                  sender: 'them',
+                  senderUid,
+                  text: rawText,
+                  time: formattedTime,
+                },
+              ],
+              true
+            );
+            setChatRoomPreviews((prev) => ({
+              ...prev,
+              [cleanPartner]: {
+                text: prev[cleanPartner]?.text || '',
+                time: formattedTime,
+              },
+            }));
+          }
+        }
+      } catch {
+        // Ignore malformed P2P data channel frame
+      }
+    };
+  };
+
+  // Start a background WebRTC P2P DataChannel offer to a chat partner
+  const ensureChatP2PConnected = async (meta: {
+    roomId: string;
+    user1Uid: string;
+    user2Uid: string;
+    user1Username: string;
+    user2Username: string;
+    partnerUsername: string;
+  }) => {
+    if (!firebaseUser) return;
+    const cleanPartner = sanitizeUsername(meta.partnerUsername);
+    if (!cleanPartner) return;
+
+    const existing = chatP2PPeersRef.current.get(cleanPartner);
+    if (existing) {
+      if (existing.dc && existing.dc.readyState === 'open') {
+        return;
+      }
+      if (
+        existing.pc.connectionState !== 'failed' &&
+        existing.pc.connectionState !== 'closed' &&
+        Date.now() - existing.createdAtMs < 10000
+      ) {
+        return;
+      }
+      try {
+        existing.dc?.close();
+        existing.pc.close();
+      } catch {
+        // Ignore cleanup errors
+      }
+      chatP2PPeersRef.current.delete(cleanPartner);
+    }
+
+    try {
+      const pc = new RTCPeerConnection(RTC_CONFIG);
+      const dc = pc.createDataChannel('letstalk_chat_p2p', { ordered: true });
+      const nonce = `cp2p_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+      chatP2PPeersRef.current.set(cleanPartner, {
+        pc,
+        dc,
+        roomId: meta.roomId,
+        partnerUsername: cleanPartner,
+        nonce,
+        createdAtMs: Date.now(),
+      });
+
+      bindChatP2PDataChannel(dc, meta.roomId, cleanPartner);
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await waitBriefIceGathering(pc, 320);
+
+      const compactSdp = compactDataChannelSdp(pc.localDescription?.sdp || offer.sdp || '');
+      if (!compactSdp) return;
+
+      await ensureChatRoomCreated(meta);
+      const sigDocId = `p2p_offer_${firebaseUser.uid.slice(0, 12)}`;
+      const signalPayload = `__LT_P2P_SIGNAL__:${JSON.stringify({
+        signal: 'offer',
+        nonce,
+        sdp: compactSdp,
+      })}`.slice(0, 4000);
+
+      await setDoc(doc(db, 'chats', meta.roomId, 'messages', sigDocId), {
+        user1Uid: meta.user1Uid,
+        user2Uid: meta.user2Uid,
+        senderUid: firebaseUser.uid,
+        text: signalPayload,
+        timeLabel: 'P2P',
+        isVanish: true,
+        createdAt: serverTimestamp(),
+      });
+    } catch {
+      // If P2P offer fails (e.g. offline/quota), chat seamlessly falls back to Firestore/cache
+    }
+  };
+
+  // Handle incoming P2P DataChannel offer or answer from any screen/tab on the website
+  const handleIncomingChatP2PSignal = async (
+    roomId: string,
+    partnerUsername: string,
+    docId: string,
+    rawSignalText: string
+  ) => {
+    if (!firebaseUser) return;
+    const cleanPartner = sanitizeUsername(partnerUsername);
+    const cleanMyUname = sanitizeUsername(myUsername);
+    if (!cleanPartner || !cleanMyUname) return;
+
+    // Immediately purge the temporary signaling packet from Firestore so storage stays clean
+    deleteDoc(doc(db, 'chats', roomId, 'messages', docId)).catch(() => {});
+
+    try {
+      const parsed = JSON.parse(rawSignalText.slice('__LT_P2P_SIGNAL__:'.length));
+      if (!parsed || typeof parsed.nonce !== 'string' || typeof parsed.sdp !== 'string') return;
+
+      const signalType = parsed.signal;
+      const nonce = parsed.nonce;
+      const remoteSdp = parsed.sdp;
+
+      if (signalType === 'offer') {
+        if (chatP2PHandledNoncesRef.current.has(nonce)) return;
+        chatP2PHandledNoncesRef.current.add(nonce);
+
+        const parts = roomId.split('_');
+        if (parts.length !== 2) return;
+        const [user1Uid, user2Uid] = parts;
+
+        const prevPeer = chatP2PPeersRef.current.get(cleanPartner);
+        if (prevPeer) {
+          try {
+            prevPeer.dc?.close();
+            prevPeer.pc.close();
+          } catch {
+            // Ignore close error
+          }
+        }
+
+        const pc = new RTCPeerConnection(RTC_CONFIG);
+        chatP2PPeersRef.current.set(cleanPartner, {
+          pc,
+          dc: null,
+          roomId,
+          partnerUsername: cleanPartner,
+          nonce,
+          createdAtMs: Date.now(),
+        });
+
+        pc.ondatachannel = (ev) => {
+          bindChatP2PDataChannel(ev.channel, roomId, cleanPartner);
+        };
+
+        await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: remoteSdp }));
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        await waitBriefIceGathering(pc, 320);
+
+        const compactAnswerSdp = compactDataChannelSdp(
+          pc.localDescription?.sdp || answer.sdp || ''
+        );
+        if (!compactAnswerSdp) return;
+
+        const ansDocId = `p2p_ans_${firebaseUser.uid.slice(0, 12)}`;
+        const answerPayload = `__LT_P2P_SIGNAL__:${JSON.stringify({
+          signal: 'answer',
+          nonce,
+          sdp: compactAnswerSdp,
+        })}`.slice(0, 4000);
+
+        await setDoc(doc(db, 'chats', roomId, 'messages', ansDocId), {
+          user1Uid,
+          user2Uid,
+          senderUid: firebaseUser.uid,
+          text: answerPayload,
+          timeLabel: 'P2P',
+          isVanish: true,
+          createdAt: serverTimestamp(),
+        });
+      } else if (signalType === 'answer') {
+        const peer = chatP2PPeersRef.current.get(cleanPartner);
+        if (peer && peer.nonce === nonce && peer.pc.signalingState === 'have-local-offer') {
+          await peer.pc.setRemoteDescription(
+            new RTCSessionDescription({ type: 'answer', sdp: remoteSdp })
+          );
+        }
+      }
+    } catch {
+      // Ignore malformed P2P signaling envelope
+    }
+  };
+
+  // Send a chat packet (normal message, reply, emoji reaction, unsend, or vanish message) via P2P DataChannel first (0 Firestore reads/writes when online!) with automatic Firestore fallback if partner is offline
+  const sendChatPacketHybrid = async (
+    meta: {
+      roomId: string;
+      user1Uid: string;
+      user2Uid: string;
+      user1Username: string;
+      user2Username: string;
+      partnerUsername: string;
+    },
+    packetId: string,
+    relayText: string,
+    nowTime: string,
+    isVanish: boolean,
+    touchRoomTimestamp: boolean
+  ) => {
+    if (!firebaseUser) return;
+    const cleanPartner = sanitizeUsername(meta.partnerUsername);
+    const peer = chatP2PPeersRef.current.get(cleanPartner);
+
+    // 1. Try instant WebRTC P2P DataChannel delivery if open (~20ms, 0 Firestore reads/writes!)
+    if (peer && peer.dc && peer.dc.readyState === 'open') {
+      const ackReceived = await new Promise<boolean>((resolve) => {
+        const timer = window.setTimeout(() => {
+          chatP2PPendingAcksRef.current.delete(packetId);
+          resolve(false);
+        }, 900);
+        chatP2PPendingAcksRef.current.set(packetId, () => {
+          window.clearTimeout(timer);
+          resolve(true);
+        });
+        try {
+          peer.dc!.send(
+            JSON.stringify({
+              type: 'chat_packet',
+              id: packetId,
+              senderUid: firebaseUser.uid,
+              text: relayText,
+              time: nowTime,
+              isVanish,
+            })
+          );
+        } catch {
+          window.clearTimeout(timer);
+          chatP2PPendingAcksRef.current.delete(packetId);
+          resolve(false);
+        }
+      });
+
+      if (ackReceived) {
+        return;
+      }
+    }
+
+    // 2. Fallback to Firestore Relay-and-Delete if partner is offline or P2P is not yet open,
+    // and trigger background P2P handshake in case partner is online on another tab/screen
+    void ensureChatP2PConnected(meta);
+
+    try {
+      const roomRef = await ensureChatRoomCreated(meta);
+      if (isVanish) {
+        vanishMessageIdsRef.current = [...vanishMessageIdsRef.current, packetId];
+      }
+      await setDoc(doc(db, 'chats', meta.roomId, 'messages', packetId), {
+        user1Uid: meta.user1Uid,
+        user2Uid: meta.user2Uid,
+        senderUid: firebaseUser.uid,
+        text: relayText,
+        timeLabel: nowTime,
+        isVanish,
+        createdAt: serverTimestamp(),
+      });
+      if (touchRoomTimestamp && !isVanish) {
+        await updateDoc(roomRef, {
+          lastMessageText: '',
+          lastMessageTime: nowTime,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `chats/${meta.roomId}/messages/${packetId}`);
+    }
+  };
+
+  // Clean up all P2P Chat DataChannels on unmount
+  useEffect(() => {
+    const peersMap = chatP2PPeersRef.current;
+    return () => {
+      peersMap.forEach((p) => {
+        try {
+          p.dc?.close();
+          p.pc.close();
+        } catch {
+          // Ignore close errors
+        }
+      });
+      peersMap.clear();
+    };
+  }, []);
+
+  // Background WhatsApp-style inbox drainer + Global P2P Chat Signaling Listener for ALL rooms (contacts + unsaved strangers):
+  // Runs globally across the entire website so P2P chat & incoming messages work no matter which screen/tab the user is on!
   useEffect(() => {
     if (!firebaseUser) {
       setChatRoomPreviews({});
@@ -4220,7 +4951,7 @@ function LetsTalkAppContent() {
       const unsub = onSnapshot(
         msgsQuery,
         (msgsSnap) => {
-          const allIncoming = msgsSnap.docs
+          const allDocs = msgsSnap.docs
             .map((d) => {
               const data = d.data();
               const ts =
@@ -4237,12 +4968,49 @@ function LetsTalkAppContent() {
                 ts,
               };
             })
-            .filter((m) => m.senderUid !== firebaseUser.uid)
             .sort((a, b) => a.ts - b.ts);
 
-          const normalIncoming = allIncoming.filter((m) => !m.isVanish);
+          // 1. Intercept any incoming WebRTC P2P DataChannel handshake signals
+          const p2pSignalDocs = allDocs.filter(
+            (m) => m.senderUid !== firebaseUser.uid && m.text.startsWith('__LT_P2P_SIGNAL__:')
+          );
+          p2pSignalDocs.forEach((sigDoc) => {
+            void handleIncomingChatP2PSignal(roomId, partnerUsername, sigDoc.id, sigDoc.text);
+          });
+
+          // 2. Process non-signal documents
+          const chatDocs = allDocs.filter((m) => !m.text.startsWith('__LT_P2P_SIGNAL__:'));
+          const normalIncoming = chatDocs.filter(
+            (m) => !m.isVanish && m.senderUid !== firebaseUser.uid
+          );
           if (normalIncoming.length > 0) {
             ingestAndPurgeRelayedMessages(roomId, partnerUsername, normalIncoming);
+          }
+
+          // 3. If this room is the currently open chat, sync any cloud Vanish Mode messages too
+          if (activeChatRoomMetaRef.current?.roomId === roomId) {
+            const tempVanishDocs = chatDocs.filter((m) => m.isVanish);
+            vanishMessageIdsRef.current = tempVanishDocs.map((m) => m.id);
+            if (tempVanishDocs.length > 0) {
+              setVanishMessages((prev) => {
+                const existingIds = new Set(prev.map((m) => m.id));
+                const next = [...prev];
+                tempVanishDocs.forEach(({ id, sender, text, time }) => {
+                  if (existingIds.has(id)) return;
+                  const decoded = decodeRelayedChatPayload(text);
+                  if (decoded.kind === 'message') {
+                    next.push({
+                      id,
+                      sender,
+                      text: decoded.text,
+                      time,
+                      ...(decoded.replyTo ? { replyTo: decoded.replyTo } : {}),
+                    });
+                  }
+                });
+                return next;
+              });
+            }
           }
         },
         () => {}
@@ -4254,16 +5022,49 @@ function LetsTalkAppContent() {
     const q1 = query(collection(db, 'chats'), where('user1Uid', '==', firebaseUser.uid));
     const q2 = query(collection(db, 'chats'), where('user2Uid', '==', firebaseUser.uid));
 
+    const applyIncomingRoomProfileSync = (partner: string, rawLastText: string): string => {
+      if (!rawLastText.startsWith('__LT_PROFILE__:')) return rawLastText;
+      try {
+        const parsed = JSON.parse(rawLastText.slice('__LT_PROFILE__:'.length)) as {
+          u?: string;
+          n?: string;
+          b?: string;
+          p?: string;
+          uid?: string;
+        };
+        const targetUname = sanitizeUsername(parsed.u || partner);
+        if (targetUname) {
+          applyAndCacheContactProfile(targetUname, {
+            uid: parsed.uid,
+            displayName: parsed.n,
+            bio: parsed.b,
+            photoUrl: parsed.p,
+          });
+        }
+      } catch {
+        // Ignore malformed profile sync payload
+      }
+      return '';
+    };
+
     const unsub1 = onSnapshot(
       q1,
       (snap) => {
         Object.keys(previews1).forEach((k) => delete previews1[k]);
         snap.docs.forEach((d) => {
+          knownChatRoomIdsRef.current.add(d.id);
           const data = d.data();
           const partner = sanitizeUsername(String(data.user2Username || ''));
           if (partner) {
+            if (data.user2Uid) {
+              rememberUsernameUid(partner, String(data.user2Uid));
+            }
+            const cleanPreviewText = applyIncomingRoomProfileSync(
+              partner,
+              String(data.lastMessageText || '')
+            );
             previews1[partner] = {
-              text: String(data.lastMessageText || ''),
+              text: cleanPreviewText,
               time: formatTimeWithAmPm(String(data.lastMessageTime || '')),
             };
             ensureRoomMessagesListener(d.id, 'user1Uid', partner);
@@ -4279,11 +5080,19 @@ function LetsTalkAppContent() {
       (snap) => {
         Object.keys(previews2).forEach((k) => delete previews2[k]);
         snap.docs.forEach((d) => {
+          knownChatRoomIdsRef.current.add(d.id);
           const data = d.data();
           const partner = sanitizeUsername(String(data.user1Username || ''));
           if (partner) {
+            if (data.user1Uid) {
+              rememberUsernameUid(partner, String(data.user1Uid));
+            }
+            const cleanPreviewText = applyIncomingRoomProfileSync(
+              partner,
+              String(data.lastMessageText || '')
+            );
             previews2[partner] = {
-              text: String(data.lastMessageText || ''),
+              text: cleanPreviewText,
               time: formatTimeWithAmPm(String(data.lastMessageTime || '')),
             };
             ensureRoomMessagesListener(d.id, 'user2Uid', partner);
@@ -4313,6 +5122,21 @@ function LetsTalkAppContent() {
         deleteDoc(doc(db, 'chats', meta.roomId, 'messages', msgId)).catch(() => {});
       });
       if (disableCloudFlag) {
+        const peer = chatP2PPeersRef.current.get(sanitizeUsername(meta.partnerUsername));
+        if (peer?.dc?.readyState === 'open') {
+          try {
+            peer.dc.send(
+              JSON.stringify({
+                type: 'chat_vanish_toggle',
+                id: `vt_${Date.now()}`,
+                vanishMode: false,
+              })
+            );
+            return;
+          } catch {
+            // Fallback to Firestore below
+          }
+        }
         updateDoc(doc(db, 'chats', meta.roomId), {
           vanishMode: false,
           updatedAt: serverTimestamp(),
@@ -4329,6 +5153,9 @@ function LetsTalkAppContent() {
     user2Username: string;
   }) => {
     const roomRef = doc(db, 'chats', meta.roomId);
+    if (knownChatRoomIdsRef.current.has(meta.roomId)) {
+      return roomRef;
+    }
     const snap = await getDoc(roomRef);
     if (!snap.exists()) {
       await setDoc(roomRef, {
@@ -4342,6 +5169,7 @@ function LetsTalkAppContent() {
         updatedAt: serverTimestamp(),
       });
     }
+    knownChatRoomIdsRef.current.add(meta.roomId);
     return roomRef;
   };
 
@@ -4358,10 +5186,8 @@ function LetsTalkAppContent() {
     }
 
     try {
-      const partnerSnap = await getDoc(doc(db, 'usernames', cleanPartnerUname));
-      if (!partnerSnap.exists() || !partnerSnap.data()?.uid) return null;
-      const partnerUid = String(partnerSnap.data().uid);
-      if (partnerUid === firebaseUser.uid) return null;
+      const partnerUid = await resolveTargetUserUid(cleanPartnerUname);
+      if (!partnerUid || partnerUid === firebaseUser.uid) return null;
 
       const isUser1 = firebaseUser.uid < partnerUid;
       const user1Uid = isUser1 ? firebaseUser.uid : partnerUid;
@@ -4397,6 +5223,21 @@ function LetsTalkAppContent() {
 
     const meta = activeChatRoomMetaRef.current;
     if (meta && firebaseUser) {
+      const peer = chatP2PPeersRef.current.get(sanitizeUsername(meta.partnerUsername));
+      if (peer?.dc?.readyState === 'open') {
+        try {
+          peer.dc.send(
+            JSON.stringify({
+              type: 'chat_vanish_toggle',
+              id: `vt_${Date.now()}`,
+              vanishMode: true,
+            })
+          );
+          return;
+        } catch {
+          // Fallback to Firestore below
+        }
+      }
       try {
         const roomRef = await ensureChatRoomCreated(meta);
         await updateDoc(roomRef, {
@@ -4409,7 +5250,7 @@ function LetsTalkAppContent() {
     }
   };
 
-  // Real-time Firestore listener for the currently open Chat conversation (Permanent + Vanish)
+  // Resolve active chat room metadata & automatically establish direct WebRTC P2P DataChannel when opening a chat
   useEffect(() => {
     if (!activeChatContact) {
       purgeVanishMessages(true);
@@ -4437,13 +5278,11 @@ function LetsTalkAppContent() {
 
     let cancelled = false;
     let unsubRoom: (() => void) | null = null;
-    let unsubMsgs: (() => void) | null = null;
 
     (async () => {
       try {
-        const partnerSnap = await getDoc(doc(db, 'usernames', cleanPartnerUname));
-        if (cancelled || !partnerSnap.exists() || !partnerSnap.data()?.uid) return;
-        const partnerUid = String(partnerSnap.data().uid);
+        const partnerUid = await resolveTargetUserUid(cleanPartnerUname);
+        if (cancelled || !partnerUid) return;
         if (partnerUid === firebaseUser.uid) return;
 
         const isUser1 = firebaseUser.uid < partnerUid;
@@ -4463,6 +5302,9 @@ function LetsTalkAppContent() {
         };
         activeChatRoomMetaRef.current = meta;
 
+        // Immediately connect WebRTC P2P DataChannel in the background if partner is online anywhere on the website
+        void ensureChatP2PConnected(meta);
+
         const roomRef = doc(db, 'chats', roomId);
         unsubRoom = onSnapshot(
           roomRef,
@@ -4479,61 +5321,6 @@ function LetsTalkAppContent() {
           },
           () => {}
         );
-
-        const roleField = isUser1 ? 'user1Uid' : 'user2Uid';
-        const msgsQuery = query(
-          collection(db, 'chats', roomId, 'messages'),
-          where(roleField, '==', firebaseUser.uid)
-        );
-
-        unsubMsgs = onSnapshot(
-          msgsQuery,
-          (snap) => {
-            if (cancelled) return;
-            const docs = snap.docs
-              .map((d) => {
-                const data = d.data();
-                const ts =
-                  data.createdAt && typeof data.createdAt.toMillis === 'function'
-                    ? data.createdAt.toMillis()
-                    : Date.now();
-                return {
-                  id: d.id,
-                  sender: (data.senderUid === firebaseUser.uid ? 'me' : 'them') as 'me' | 'them',
-                  senderUid: String(data.senderUid || ''),
-                  text: String(data.text || ''),
-                  time: formatTimeWithAmPm(String(data.timeLabel || '')),
-                  isVanish: data.isVanish === true,
-                  ts,
-                };
-              })
-              .sort((a, b) => a.ts - b.ts);
-
-            const permanentDocs = docs.filter((m) => !m.isVanish);
-            const tempVanishDocs = docs.filter((m) => m.isVanish);
-            vanishMessageIdsRef.current = tempVanishDocs.map((m) => m.id);
-            const parsedVanish: ChatMessage[] = [];
-            tempVanishDocs.forEach(({ id, sender, text, time }) => {
-              const decoded = decodeRelayedChatPayload(text);
-              if (decoded.kind === 'message') {
-                parsedVanish.push({
-                  id,
-                  sender,
-                  text: decoded.text,
-                  time,
-                  ...(decoded.replyTo ? { replyTo: decoded.replyTo } : {}),
-                });
-              }
-            });
-            setVanishMessages(parsedVanish);
-
-            // Merge incoming relayed messages into local device storage and purge delivered copies from Firestore
-            if (permanentDocs.length > 0) {
-              ingestAndPurgeRelayedMessages(roomId, cleanPartnerUname, permanentDocs);
-            }
-          },
-          () => {}
-        );
       } catch {
         // Fallback smoothly to local saved threads
       }
@@ -4542,7 +5329,6 @@ function LetsTalkAppContent() {
     return () => {
       cancelled = true;
       if (unsubRoom) unsubRoom();
-      if (unsubMsgs) unsubMsgs();
       purgeVanishMessages(true);
       activeChatRoomMetaRef.current = null;
     };
@@ -4606,28 +5392,12 @@ function LetsTalkAppContent() {
       setVanishMessages((prev) => [...prev, myMsg]);
       const meta = await getOrResolveChatRoomMeta(uname);
       if (meta && firebaseUser) {
-        try {
-          await ensureChatRoomCreated(meta);
-          vanishMessageIdsRef.current = [...vanishMessageIdsRef.current, msgId];
-          await setDoc(doc(db, 'chats', meta.roomId, 'messages', msgId), {
-            user1Uid: meta.user1Uid,
-            user2Uid: meta.user2Uid,
-            senderUid: firebaseUser.uid,
-            text: relayText,
-            timeLabel: nowTime,
-            isVanish: true,
-            createdAt: serverTimestamp(),
-          });
-        } catch {
-          // Keep temporary local message until user exits Vanish Mode
-        }
+        await sendChatPacketHybrid(meta, msgId, relayText, nowTime, true, false);
       }
       return;
     }
 
-    // WhatsApp-style permanent chat:
-    // Save immediately to this device's localStorage; send through Firestore ONLY as a temporary relay
-    // which the recipient deletes from Firestore the moment they receive and save it locally.
+    // Save immediately to this device's localStorage; deliver via direct P2P DataChannel if partner is online (0 Firestore reads/writes!), or fall back to Firestore relay if partner is offline
     setChatThreads((prev) => {
       const next = {
         ...prev,
@@ -4639,25 +5409,7 @@ function LetsTalkAppContent() {
 
     const meta = await getOrResolveChatRoomMeta(uname);
     if (meta && firebaseUser) {
-      try {
-        const roomRef = await ensureChatRoomCreated(meta);
-        await setDoc(doc(db, 'chats', meta.roomId, 'messages', msgId), {
-          user1Uid: meta.user1Uid,
-          user2Uid: meta.user2Uid,
-          senderUid: firebaseUser.uid,
-          text: relayText,
-          timeLabel: nowTime,
-          isVanish: false,
-          createdAt: serverTimestamp(),
-        });
-        await updateDoc(roomRef, {
-          lastMessageText: '',
-          lastMessageTime: nowTime,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `chats/${meta.roomId}/messages/${msgId}`);
-      }
+      await sendChatPacketHybrid(meta, msgId, relayText, nowTime, false, true);
     }
   };
 
@@ -4685,29 +5437,18 @@ function LetsTalkAppContent() {
 
     const meta = await getOrResolveChatRoomMeta(uname);
     if (meta && firebaseUser) {
-      try {
-        const roomRef = await ensureChatRoomCreated(meta);
-        const ctrlId = `ctrl_react_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        const nowTime = new Date().toLocaleTimeString('en-US', {
-          hour: 'numeric',
-          minute: '2-digit',
-          hour12: true,
-        });
-        await setDoc(doc(db, 'chats', meta.roomId, 'messages', ctrlId), {
-          user1Uid: meta.user1Uid,
-          user2Uid: meta.user2Uid,
-          senderUid: firebaseUser.uid,
-          text: `__LT_CTRL__:${JSON.stringify({ ctrl: 'react', targetId: msg.id, emoji: nextEmoji })}`,
-          timeLabel: nowTime,
-          isVanish: false,
-          createdAt: serverTimestamp(),
-        });
-        await updateDoc(roomRef, {
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // Ignore transient reaction relay errors
-      }
+      const ctrlId = `ctrl_react_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const nowTime = new Date().toLocaleTimeString('en-US', {
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+      });
+      const ctrlText = `__LT_CTRL__:${JSON.stringify({
+        ctrl: 'react',
+        targetId: msg.id,
+        emoji: nextEmoji,
+      })}`;
+      await sendChatPacketHybrid(meta, ctrlId, ctrlText, nowTime, false, false);
     }
   };
 
@@ -4737,32 +5478,20 @@ function LetsTalkAppContent() {
 
     const meta = await getOrResolveChatRoomMeta(uname);
     if (meta && firebaseUser) {
-      try {
-        const roomRef = await ensureChatRoomCreated(meta);
-        // Also delete the original relay document if it hasn't been drained yet
+      const peer = chatP2PPeersRef.current.get(uname);
+      if (!peer || !peer.dc || peer.dc.readyState !== 'open') {
+        // Also delete the original relay document if it was queued in Firestore while partner was offline
         deleteDoc(doc(db, 'chats', meta.roomId, 'messages', msg.id)).catch(() => {});
-
-        const ctrlId = `ctrl_unsend_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-        const nowTime = new Date().toLocaleTimeString('en-US', {
-          hour: 'numeric',
-          minute: '2-digit',
-          hour12: true,
-        });
-        await setDoc(doc(db, 'chats', meta.roomId, 'messages', ctrlId), {
-          user1Uid: meta.user1Uid,
-          user2Uid: meta.user2Uid,
-          senderUid: firebaseUser.uid,
-          text: `__LT_CTRL__:${JSON.stringify({ ctrl: 'unsend', targetId: msg.id })}`,
-          timeLabel: nowTime,
-          isVanish: false,
-          createdAt: serverTimestamp(),
-        });
-        await updateDoc(roomRef, {
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // Ignore transient unsend relay errors
       }
+
+      const ctrlId = `ctrl_unsend_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const nowTime = new Date().toLocaleTimeString('en-US', {
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+      });
+      const ctrlText = `__LT_CTRL__:${JSON.stringify({ ctrl: 'unsend', targetId: msg.id })}`;
+      await sendChatPacketHybrid(meta, ctrlId, ctrlText, nowTime, false, false);
     }
   };
 
@@ -4831,11 +5560,15 @@ function LetsTalkAppContent() {
       avatarColor: chosenColor,
     };
 
-    // Optimistically reflect newly added contact immediately across Contacts, Chat, and Talkie
-    setContacts((prev) => [
-      newItem,
-      ...prev.filter((c) => sanitizeUsername(c.username) !== cleanUser),
-    ]);
+    // Optimistically reflect newly added contact immediately across Contacts, Chat, and Talkie and persist in localStorage
+    setContacts((prev) => {
+      const next = [
+        newItem,
+        ...prev.filter((c) => sanitizeUsername(c.username) !== cleanUser),
+      ];
+      saveCachedContacts(next, firebaseUser?.uid);
+      return next;
+    });
     setContactsSearchQuery('');
     setChatSearchQuery('');
     setTalkieSearchQuery('');
@@ -4868,6 +5601,11 @@ function LetsTalkAppContent() {
   const handleDeleteContact = async (id: string, contactUsername?: string) => {
     setExpandedContactId((prev) => (prev === id ? null : prev));
     setShowDetailMenu(false);
+    setContacts((prev) => {
+      const next = prev.filter((c) => c.id !== id);
+      saveCachedContacts(next, firebaseUser?.uid);
+      return next;
+    });
     if (firebaseUser) {
       const contactPath = `users/${firebaseUser.uid}/contacts/${id}`;
       try {
@@ -4875,8 +5613,6 @@ function LetsTalkAppContent() {
       } catch (err) {
         handleFirestoreError(err, OperationType.DELETE, contactPath);
       }
-    } else {
-      setContacts((prev) => prev.filter((c) => c.id !== id));
     }
     const cleanRemoved = sanitizeUsername(contactUsername || id);
     if (cleanRemoved) {
@@ -4963,11 +5699,13 @@ function LetsTalkAppContent() {
       }
 
       if (savedContact) {
-        setContacts((prev) =>
-          prev.map((c) =>
+        setContacts((prev) => {
+          const next = prev.map((c) =>
             c.id === savedContact.id ? { ...c, name: trimmed, initial: newInitial } : c
-          )
-        );
+          );
+          saveCachedContacts(next, firebaseUser?.uid);
+          return next;
+        });
       }
       setSelectedContact((prev) =>
         sanitizeUsername(prev.username) === cleanUname
@@ -5432,13 +6170,12 @@ function LetsTalkAppContent() {
     }
 
     try {
-      const partnerSnap = await getDoc(doc(db, 'usernames', cleanPartnerUsername));
-      if (!partnerSnap.exists() || !partnerSnap.data()?.uid) {
+      const partnerUid = await resolveTargetUserUid(cleanPartnerUsername);
+      if (!partnerUid) {
         setWalkieStatus('error');
         setWalkieError(`@${cleanPartnerUsername} is not registered on LetsTalk yet.`);
         return;
       }
-      const partnerUid = String(partnerSnap.data().uid);
       if (partnerUid === firebaseUser.uid) {
         setWalkieStatus('error');
         setWalkieError('Select another user to open a live Walkie-Talkie channel.');

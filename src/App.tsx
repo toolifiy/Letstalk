@@ -1205,8 +1205,7 @@ function DpBottomSignalBarsIcon({ quality }: { quality: NetworkQuality }) {
   );
 }
 
-const DEFAULT_OUTGOING_DIALING_TUNE_SRC =
-  '/assets/aistudio/classic_mobile_dialing_tone_extended_clean_c104a43d.wav';
+const DEFAULT_OUTGOING_DIALING_TUNE_SRC = `${import.meta.env.BASE_URL}assets/aistudio/classic_mobile_dialing_tone_extended_clean_c104a43d.wav`;
 
 function LetsTalkAppContent() {
   const [cachedProfile] = useState<CachedAuthProfile | null>(() => loadCachedAuthProfile());
@@ -2798,6 +2797,7 @@ function LetsTalkAppContent() {
   }, [activeScreen, callStatus, activeCallId, isSpeakerOn]);
 
   // Track elapsed ringing seconds for the Dialing (0-5s) -> Calling (5-15s) -> Ringing / 3s cycle sequence
+  // and keep the outgoing dialing tune alive if mobile getUserMedia() momentarily pauses it
   useEffect(() => {
     if (callStatus !== 'ringing') {
       setRingingElapsedSeconds(0);
@@ -2806,6 +2806,15 @@ function LetsTalkAppContent() {
     setRingingElapsedSeconds(0);
     const timer = window.setInterval(() => {
       setRingingElapsedSeconds((prev) => prev + 1);
+      if (
+        callStatusRef.current === 'ringing' &&
+        activeScreenRef.current !== 'incoming' &&
+        outgoingDialToneAudioRef.current &&
+        outgoingDialToneAudioRef.current.paused
+      ) {
+        outgoingDialToneAudioRef.current.volume = isSpeakerOnRef.current ? 1.0 : 0.5;
+        outgoingDialToneAudioRef.current.play().catch(() => {});
+      }
     }, 1000);
     return () => window.clearInterval(timer);
   }, [callStatus, activeCallId]);
@@ -3206,6 +3215,18 @@ function LetsTalkAppContent() {
       }
 
       const localStream = await acquireMediaStream(mode);
+
+      // Resume outgoing dialing tune immediately after getUserMedia() audio focus transition on Android/iOS
+      if (callStatusRef.current === 'ringing' && activeScreenRef.current !== 'incoming') {
+        if (outgoingDialToneAudioRef.current) {
+          outgoingDialToneAudioRef.current.volume = isSpeakerOnRef.current ? 1.0 : 0.5;
+          if (outgoingDialToneAudioRef.current.paused) {
+            outgoingDialToneAudioRef.current.play().catch(() => {});
+          }
+        } else {
+          startOutgoingDialTone();
+        }
+      }
 
       const callId = `call_${Date.now()}_${firebaseUser.uid.slice(0, 6)}`;
       handledCallIdsRef.current.add(callId);

@@ -4555,6 +4555,30 @@ function LetsTalkAppContent() {
           return;
         }
 
+        if (parsed.type === 'walkie_ptt_status' && typeof parsed.talking === 'boolean') {
+          const isTalkingNow = parsed.talking;
+          setActiveWalkiePeers((prev) => {
+            if (isTalkingNow) {
+              if (prev[cleanPartner]) return prev;
+              return { ...prev, [cleanPartner]: true };
+            }
+            if (!prev[cleanPartner]) return prev;
+            const next = { ...prev };
+            delete next[cleanPartner];
+            return next;
+          });
+          const activeMeta = walkieRoomMetaRef.current;
+          if (activeMeta) {
+            const activePartner = activeMeta.isUser1
+              ? sanitizeUsername(activeMeta.user2Username)
+              : sanitizeUsername(activeMeta.user1Username);
+            if (activePartner === cleanPartner) {
+              setIsPartnerHoldingPtt(isTalkingNow);
+            }
+          }
+          return;
+        }
+
         if (parsed.type === 'chat_vanish_toggle' && typeof parsed.id === 'string') {
           try {
             dc.send(JSON.stringify({ type: 'chat_ack', id: parsed.id }));
@@ -5792,97 +5816,11 @@ function LetsTalkAppContent() {
     return 0;
   });
 
-  // Listen to active Walkie-Talkie rooms so Talkie tab green dot lights up ONLY when someone is actively pressing the mic to talk to us
+  // Clear Walkie-Talkie active talking indicators on sign-out (live indicators are driven via P2P DataChannel + 1-to-1 room listener with 0 background Firestore polling!)
   useEffect(() => {
     if (!firebaseUser) {
       setActiveWalkiePeers({});
-      return;
     }
-
-    const talkingPeersAsUser1: Record<string, number> = {};
-    const talkingPeersAsUser2: Record<string, number> = {};
-    const TALKIE_HOLD_MAX_AGE_MS = 45000;
-
-    const syncCombinedPeers = () => {
-      const now = Date.now();
-      const nextActive: Record<string, boolean> = {};
-      Object.entries(talkingPeersAsUser1).forEach(([uname, updatedMs]) => {
-        if (now - updatedMs < TALKIE_HOLD_MAX_AGE_MS) {
-          nextActive[uname] = true;
-        }
-      });
-      Object.entries(talkingPeersAsUser2).forEach(([uname, updatedMs]) => {
-        if (now - updatedMs < TALKIE_HOLD_MAX_AGE_MS) {
-          nextActive[uname] = true;
-        }
-      });
-      setActiveWalkiePeers(nextActive);
-    };
-
-    const q1 = query(collection(db, 'walkie'), where('user1Uid', '==', firebaseUser.uid));
-    const q2 = query(collection(db, 'walkie'), where('user2Uid', '==', firebaseUser.uid));
-
-    const unsub1 = onSnapshot(
-      q1,
-      (snap) => {
-        Object.keys(talkingPeersAsUser1).forEach((k) => delete talkingPeersAsUser1[k]);
-        snap.docs.forEach((d) => {
-          const data = d.data();
-          const partnerUname = sanitizeUsername(String(data.user2Username || ''));
-          const updatedMs =
-            data.updatedAt && typeof data.updatedAt.toMillis === 'function'
-              ? data.updatedAt.toMillis()
-              : 0;
-          if (
-            partnerUname &&
-            data.user2Active === true &&
-            data.user2Talking === true &&
-            updatedMs > 0
-          ) {
-            talkingPeersAsUser1[partnerUname] = updatedMs;
-          }
-        });
-        syncCombinedPeers();
-      },
-      () => {
-        // Ignore transient presence errors
-      }
-    );
-
-    const unsub2 = onSnapshot(
-      q2,
-      (snap) => {
-        Object.keys(talkingPeersAsUser2).forEach((k) => delete talkingPeersAsUser2[k]);
-        snap.docs.forEach((d) => {
-          const data = d.data();
-          const partnerUname = sanitizeUsername(String(data.user1Username || ''));
-          const updatedMs =
-            data.updatedAt && typeof data.updatedAt.toMillis === 'function'
-              ? data.updatedAt.toMillis()
-              : 0;
-          if (
-            partnerUname &&
-            data.user1Active === true &&
-            data.user1Talking === true &&
-            updatedMs > 0
-          ) {
-            talkingPeersAsUser2[partnerUname] = updatedMs;
-          }
-        });
-        syncCombinedPeers();
-      },
-      () => {
-        // Ignore transient presence errors
-      }
-    );
-
-    const expiryTimer = window.setInterval(syncCombinedPeers, 4000);
-
-    return () => {
-      window.clearInterval(expiryTimer);
-      unsub1();
-      unsub2();
-    };
   }, [firebaseUser]);
 
   // Keep Walkie-Talkie speaker state synchronized with hidden audio element
@@ -6017,13 +5955,30 @@ function LetsTalkAppContent() {
     }
     walkieAdaptiveCleanupRef.current = attachAdaptiveNetworkMonitor(pc);
 
+    const partnerUname = sanitizeUsername(
+      meta.isUser1 ? meta.user2Username : meta.user1Username
+    );
+
     const bindDataChannel = (dc: RTCDataChannel) => {
       walkieDataChannelRef.current = dc;
       dc.onmessage = (event) => {
         try {
           const parsed = JSON.parse(String(event.data || '{}'));
           if (parsed && parsed.type === 'ptt' && typeof parsed.talking === 'boolean') {
-            setIsPartnerHoldingPtt(parsed.talking);
+            const isTalkingNow = parsed.talking;
+            setIsPartnerHoldingPtt(isTalkingNow);
+            if (partnerUname) {
+              setActiveWalkiePeers((prev) => {
+                if (isTalkingNow) {
+                  if (prev[partnerUname]) return prev;
+                  return { ...prev, [partnerUname]: true };
+                }
+                if (!prev[partnerUname]) return prev;
+                const next = { ...prev };
+                delete next[partnerUname];
+                return next;
+              });
+            }
           }
         } catch {
           // Ignore malformed data channel messages
@@ -6084,60 +6039,6 @@ function LetsTalkAppContent() {
         setWalkieStatus('connected');
       }
     };
-
-    pc.onicecandidate = (event) => {
-      if (!event.candidate || !firebaseUser) return;
-      if (walkieRoomMetaRef.current?.roomId !== meta.roomId) return;
-      const candStr = event.candidate.candidate || '';
-      if (!candStr) return;
-      const candId = `wkc_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-      setDoc(doc(db, 'walkie', meta.roomId, 'candidates', candId), {
-        user1Uid: meta.user1Uid,
-        user2Uid: meta.user2Uid,
-        senderUid: firebaseUser.uid,
-        sessionNonce: nonce,
-        candidate: candStr.slice(0, 2000),
-        sdpMid: String(event.candidate.sdpMid ?? '').slice(0, 64),
-        sdpMLineIndex:
-          typeof event.candidate.sdpMLineIndex === 'number' ? event.candidate.sdpMLineIndex : 0,
-        createdAt: serverTimestamp(),
-      }).catch(() => {});
-    };
-
-    if (firebaseUser) {
-      const roleField = meta.isUser1 ? 'user1Uid' : 'user2Uid';
-      const candQuery = query(
-        collection(db, 'walkie', meta.roomId, 'candidates'),
-        where(roleField, '==', firebaseUser.uid),
-        where('sessionNonce', '==', nonce)
-      );
-      const seenCandIds = new Set<string>();
-      walkieCandidatesUnsubRef.current = onSnapshot(
-        candQuery,
-        (snapshot) => {
-          snapshot.docChanges().forEach((change) => {
-            if (change.type !== 'added') return;
-            if (seenCandIds.has(change.doc.id)) return;
-            seenCandIds.add(change.doc.id);
-            const d = change.doc.data();
-            if (d.senderUid === firebaseUser.uid) return;
-            const iceInit: RTCIceCandidateInit = {
-              candidate: String(d.candidate || ''),
-              sdpMid: d.sdpMid ? String(d.sdpMid) : undefined,
-              sdpMLineIndex: typeof d.sdpMLineIndex === 'number' ? d.sdpMLineIndex : 0,
-            };
-            if (pc.remoteDescription && pc.remoteDescription.type) {
-              pc.addIceCandidate(new RTCIceCandidate(iceInit)).catch(() => {});
-            } else {
-              walkiePendingRemoteIceRef.current.push(iceInit);
-            }
-          });
-        },
-        () => {
-          // Ignore transient candidate listener errors
-        }
-      );
-    }
 
     return pc;
   };
@@ -6234,6 +6135,9 @@ function LetsTalkAppContent() {
         const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: false });
         const tunedOfferSdp = optimizeOpusSdp(offer.sdp || '', getDeviceNetworkProfile());
         await pc.setLocalDescription({ type: 'offer', sdp: tunedOfferSdp });
+        // Bundle initial ICE candidates directly into offerSdp (0 separate candidate docs!)
+        await waitBriefIceGathering(pc, 320);
+        const finalOfferSdp = pc.localDescription?.sdp || tunedOfferSdp;
 
         if (!docExists) {
           await setDoc(roomRef, {
@@ -6248,7 +6152,7 @@ function LetsTalkAppContent() {
             offerNonce: nonce,
             answerNonce: '',
             user2SessionId: '',
-            offerSdp: tunedOfferSdp,
+            offerSdp: finalOfferSdp,
             answerSdp: '',
             updatedAt: serverTimestamp(),
           });
@@ -6258,7 +6162,7 @@ function LetsTalkAppContent() {
             user1Talking: walkieSelfHoldingRef.current,
             offerNonce: nonce,
             answerNonce: '',
-            offerSdp: tunedOfferSdp,
+            offerSdp: finalOfferSdp,
             answerSdp: '',
             updatedAt: serverTimestamp(),
           });
@@ -6308,6 +6212,16 @@ function LetsTalkAppContent() {
           const partnerActive = isUser1 ? data.user2Active === true : data.user1Active === true;
           const partnerTalking = isUser1 ? data.user2Talking === true : data.user1Talking === true;
           setIsPartnerHoldingPtt(partnerTalking);
+          setActiveWalkiePeers((prev) => {
+            if (partnerActive && partnerTalking) {
+              if (prev[cleanPartnerUsername]) return prev;
+              return { ...prev, [cleanPartnerUsername]: true };
+            }
+            if (!prev[cleanPartnerUsername]) return prev;
+            const next = { ...prev };
+            delete next[cleanPartnerUsername];
+            return next;
+          });
 
           if (!partnerActive) {
             setWalkieStatus('waiting');
@@ -6377,8 +6291,11 @@ function LetsTalkAppContent() {
                 const answer = await pc.createAnswer();
                 const tunedAnswerSdp = optimizeOpusSdp(answer.sdp || '', getDeviceNetworkProfile());
                 await pc.setLocalDescription({ type: 'answer', sdp: tunedAnswerSdp });
+                // Bundle initial ICE candidates directly into answerSdp (0 separate candidate docs!)
+                await waitBriefIceGathering(pc, 320);
+                const finalAnswerSdp = pc.localDescription?.sdp || tunedAnswerSdp;
                 await updateDoc(roomRef, {
-                  answerSdp: tunedAnswerSdp,
+                  answerSdp: finalAnswerSdp,
                   answerNonce: incomingOfferNonce,
                   user2Active: true,
                   user2SessionId: mySessionId,
@@ -6425,18 +6342,37 @@ function LetsTalkAppContent() {
       });
     }
 
-    // Instant sub-20ms visual notification over P2P DataChannel
+    let deliveredViaP2P = false;
+
+    // 1. Instant sub-20ms Push-to-Talk state over Walkie P2P DataChannel (0 Firestore reads/writes!)
     if (walkieDataChannelRef.current && walkieDataChannelRef.current.readyState === 'open') {
       try {
         walkieDataChannelRef.current.send(JSON.stringify({ type: 'ptt', talking: holding }));
+        deliveredViaP2P = true;
       } catch {
         // Ignore data channel send error
       }
     }
 
-    // Also mirror talking state in Firestore so partner sees live status even before DC opens
+    // 2. Also notify partner's Global Chat P2P DataChannel if open so their Talkie tab green dot updates with 0 Firestore reads!
     const meta = walkieRoomMetaRef.current;
-    if (meta && firebaseUser) {
+    if (meta) {
+      const partnerUname = sanitizeUsername(
+        meta.isUser1 ? meta.user2Username : meta.user1Username
+      );
+      const globalPeer = chatP2PPeersRef.current.get(partnerUname);
+      if (globalPeer?.dc && globalPeer.dc.readyState === 'open') {
+        try {
+          globalPeer.dc.send(JSON.stringify({ type: 'walkie_ptt_status', talking: holding }));
+          deliveredViaP2P = true;
+        } catch {
+          // Ignore global P2P send error
+        }
+      }
+    }
+
+    // 3. Fallback to Firestore ONLY if P2P DataChannel is not open yet
+    if (!deliveredViaP2P && meta && firebaseUser) {
       const talkPayload = meta.isUser1
         ? { user1Talking: holding, updatedAt: serverTimestamp() }
         : { user2Talking: holding, updatedAt: serverTimestamp() };

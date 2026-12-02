@@ -1139,6 +1139,75 @@ function DynamicSignalBarsIcon({ quality }: { quality: NetworkQuality }) {
   );
 }
 
+/**
+ * Remote User DP Bottom-Edge Signal Bars (4 bars only, no text, straddling half on DP & half on outer border):
+ * - excellent (Fast): 4 bars in Green (#10B981)
+ * - medium (Good): 3 bars in Blue (#0066FF), 4th bar muted (#BFDBFE)
+ * - weak (Slow): 1 bar in Red (#EF4444), remaining bars muted (#FECACA)
+ */
+function DpBottomSignalBarsIcon({ quality }: { quality: NetworkQuality }) {
+  const activeBars = quality === 'excellent' ? 4 : quality === 'medium' ? 3 : 1;
+  const activeColor =
+    quality === 'excellent' ? '#10B981' : quality === 'medium' ? '#0066FF' : '#EF4444';
+  const inactiveColor =
+    quality === 'excellent' ? '#A7F3D0' : quality === 'medium' ? '#BFDBFE' : '#FECACA';
+
+  return (
+    <svg
+      width="22"
+      height="16"
+      viewBox="0 0 22 16"
+      fill="none"
+      aria-hidden="true"
+      className="shrink-0 drop-shadow-[0_1px_2px_rgba(0,0,0,0.22)]"
+    >
+      <rect
+        x="1"
+        y="9.5"
+        width="3.6"
+        height="5.8"
+        rx="1.2"
+        fill={activeBars >= 1 ? activeColor : inactiveColor}
+        stroke="#FFFFFF"
+        strokeWidth="0.6"
+      />
+      <rect
+        x="6.4"
+        y="6.8"
+        width="3.6"
+        height="8.5"
+        rx="1.2"
+        fill={activeBars >= 2 ? activeColor : inactiveColor}
+        stroke="#FFFFFF"
+        strokeWidth="0.6"
+      />
+      <rect
+        x="11.8"
+        y="3.8"
+        width="3.6"
+        height="11.5"
+        rx="1.2"
+        fill={activeBars >= 3 ? activeColor : inactiveColor}
+        stroke="#FFFFFF"
+        strokeWidth="0.6"
+      />
+      <rect
+        x="17.2"
+        y="0.8"
+        width="3.6"
+        height="14.5"
+        rx="1.2"
+        fill={activeBars >= 4 ? activeColor : inactiveColor}
+        stroke="#FFFFFF"
+        strokeWidth="0.6"
+      />
+    </svg>
+  );
+}
+
+const DEFAULT_OUTGOING_DIALING_TUNE_SRC =
+  '/assets/aistudio/classic_mobile_dialing_tone_extended_clean_c104a43d.wav';
+
 function LetsTalkAppContent() {
   const [cachedProfile] = useState<CachedAuthProfile | null>(() => loadCachedAuthProfile());
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(() => auth.currentUser);
@@ -1185,6 +1254,8 @@ function LetsTalkAppContent() {
   const [activeTab, setActiveTab] = useState<BottomTab>('home');
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>('main');
   const [networkQuality, setNetworkQuality] = useState<NetworkQuality>('excellent');
+  const networkQualityRef = useRef<NetworkQuality>(networkQuality);
+  networkQualityRef.current = networkQuality;
 
   // Contacts & Call History state
   const [contacts, setContacts] = useState<ContactItem[]>([]);
@@ -1257,7 +1328,7 @@ function LetsTalkAppContent() {
   const [contactPhotos, setContactPhotos] = useState<Record<string, string>>({});
   const [contactDirectoryNames, setContactDirectoryNames] = useState<Record<string, string>>({});
   const [contactPresenceMap, setContactPresenceMap] = useState<
-    Record<string, { isOnline: boolean; lastSeenMs: number }>
+    Record<string, { isOnline: boolean; lastSeenMs: number; networkQuality?: NetworkQuality }>
   >({});
   const [presenceClockNow, setPresenceClockNow] = useState<number>(() => Date.now());
   const presenceUnsubsRef = useRef<Map<string, () => void>>(new Map());
@@ -1271,13 +1342,14 @@ function LetsTalkAppContent() {
   const activeChatContactRef = useRef<ContactItem | null>(activeChatContact);
   activeChatContactRef.current = activeChatContact;
 
-  // Incoming Call Ringtone preference & Settings preview state
+  // Incoming Call Ringtone preference & Outgoing Dialing Tune refs
   const [selectedRingtoneId, setSelectedRingtoneId] = useState<RingtoneId>(() =>
     loadSelectedRingtone()
   );
   const [isRingtonePickerOpen, setIsRingtonePickerOpen] = useState(false);
   const [previewingRingtoneId, setPreviewingRingtoneId] = useState<RingtoneId | null>(null);
   const incomingRingtoneAudioRef = useRef<HTMLAudioElement | null>(null);
+  const outgoingDialToneAudioRef = useRef<HTMLAudioElement | null>(null);
   const activeRingtoneAudiosRef = useRef<Set<HTMLAudioElement>>(new Set());
   const ringtoneSessionIdRef = useRef<number>(0);
   const dialToneTimerRef = useRef<number | null>(null);
@@ -1316,6 +1388,7 @@ function LetsTalkAppContent() {
   callStatusRef.current = callStatus;
   const [activeCallMode, setActiveCallMode] = useState<'audio' | 'video'>('audio');
   const [callSeconds, setCallSeconds] = useState(0);
+  const [ringingElapsedSeconds, setRingingElapsedSeconds] = useState(0);
   const [activeCallId, setActiveCallId] = useState<string | null>(null);
   const [incomingCallPayload, setIncomingCallPayload] = useState<IncomingCallPayload | null>(null);
   const [hasLocalVideoStream, setHasLocalVideoStream] = useState(false);
@@ -1605,9 +1678,15 @@ function LetsTalkAppContent() {
             data?.lastSeenAt && typeof data.lastSeenAt.toMillis === 'function'
               ? data.lastSeenAt.toMillis()
               : 0;
+          const remoteNetQual: NetworkQuality | undefined =
+            data?.networkQuality === 'weak' ||
+            data?.networkQuality === 'medium' ||
+            data?.networkQuality === 'excellent'
+              ? data.networkQuality
+              : undefined;
           setContactPresenceMap((prev) => ({
             ...prev,
-            [uname]: { isOnline, lastSeenMs },
+            [uname]: { isOnline, lastSeenMs, networkQuality: remoteNetQual },
           }));
         },
         () => {}
@@ -1635,7 +1714,7 @@ function LetsTalkAppContent() {
     };
   }, []);
 
-  // 2c. Live Online Presence Heartbeat for the signed-in user on /usernames/{myUsername}
+  // 2c. Live Online Presence & Network Quality Heartbeat for the signed-in user on /usernames/{myUsername}
   useEffect(() => {
     const cleanMyUname = sanitizeUsername(myUsername);
     if (!firebaseUser || cleanMyUname.length < 3) return;
@@ -1646,6 +1725,7 @@ function LetsTalkAppContent() {
       updateDoc(userClaimRef, {
         isOnline: online,
         lastSeenAt: serverTimestamp(),
+        networkQuality: networkQualityRef.current,
       }).catch(() => {});
     };
 
@@ -1843,6 +1923,17 @@ function LetsTalkAppContent() {
       window.clearInterval(intervalId);
     };
   }, []);
+
+  // Sync live networkQuality changes to /usernames/{myUsername} in real time so any caller sees exact matching signal bars
+  useEffect(() => {
+    const cleanMyUname = sanitizeUsername(myUsername);
+    if (!firebaseUser || cleanMyUname.length < 3) return;
+    if (!auth.currentUser || auth.currentUser.uid !== firebaseUser.uid) return;
+    updateDoc(doc(db, 'usernames', cleanMyUname), {
+      networkQuality,
+      lastSeenAt: serverTimestamp(),
+    }).catch(() => {});
+  }, [networkQuality, firebaseUser, myUsername]);
 
   const playTapSound = (freq1 = 770, freq2 = 1336) => {
     // Never fire Web Audio tones during a live connected call or while incoming ringtone is active
@@ -2592,6 +2683,23 @@ function LetsTalkAppContent() {
       window.clearInterval(dialToneTimerRef.current);
       dialToneTimerRef.current = null;
     }
+    killAudioElementHard(outgoingDialToneAudioRef.current);
+    outgoingDialToneAudioRef.current = null;
+  };
+
+  const startOutgoingDialTone = () => {
+    stopOutgoingDialTone();
+    try {
+      const audio = new Audio(DEFAULT_OUTGOING_DIALING_TUNE_SRC);
+      audio.loop = true;
+      audio.muted = false;
+      audio.volume = isSpeakerOnRef.current ? 1.0 : 0.5;
+      audio.preload = 'auto';
+      outgoingDialToneAudioRef.current = audio;
+      audio.play().catch(() => {});
+    } catch {
+      // Ignore audio element initialization error
+    }
   };
 
   const stopAllCallTones = () => {
@@ -2666,12 +2774,41 @@ function LetsTalkAppContent() {
     };
   }, [activeScreen, selectedRingtoneId]);
 
-  // Keep Web AudioContext completely silent/suspended during active & dialing calls
-  // so Android AudioManager stays locked in pure VOICE_COMMUNICATION mode with Hardware AEC.
+  // Play default outgoing dialing tune while placing an outgoing call (callStatus === 'ringing' and not incoming)
+  // and hard-stop immediately the instant the call connects, fails, or ends.
   useEffect(() => {
-    stopOutgoingDialTone();
-    return () => stopOutgoingDialTone();
-  }, [activeScreen, callStatus, activeCallId]);
+    const isOutgoingRinging =
+      callStatus === 'ringing' &&
+      activeScreen !== 'incoming' &&
+      (activeScreen === 'audio-call' || activeScreen === 'video-call' || activeCallId !== null);
+
+    if (!isOutgoingRinging) {
+      stopOutgoingDialTone();
+      return;
+    }
+
+    if (!outgoingDialToneAudioRef.current) {
+      startOutgoingDialTone();
+    } else {
+      outgoingDialToneAudioRef.current.volume = isSpeakerOn ? 1.0 : 0.5;
+      if (outgoingDialToneAudioRef.current.paused) {
+        outgoingDialToneAudioRef.current.play().catch(() => {});
+      }
+    }
+  }, [activeScreen, callStatus, activeCallId, isSpeakerOn]);
+
+  // Track elapsed ringing seconds for the Dialing (0-5s) -> Calling (5-15s) -> Ringing / 3s cycle sequence
+  useEffect(() => {
+    if (callStatus !== 'ringing') {
+      setRingingElapsedSeconds(0);
+      return;
+    }
+    setRingingElapsedSeconds(0);
+    const timer = window.setInterval(() => {
+      setRingingElapsedSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [callStatus, activeCallId]);
 
   // Listen for real-time incoming WebRTC calls addressed to firebaseUser.uid
   useEffect(() => {
@@ -3031,9 +3168,11 @@ function LetsTalkAppContent() {
     setSelectedContact(target);
     setActiveCallMode(mode);
     recordCallHistoryEntry(target, mode);
+    setRingingElapsedSeconds(0);
     setCallStatus('ringing');
     setCallSeconds(0);
     setActiveScreen(mode === 'video' ? 'video-call' : 'audio-call');
+    startOutgoingDialTone();
 
     if (!firebaseUser) {
       setCallStatus('failed');
@@ -7924,6 +8063,47 @@ function LetsTalkAppContent() {
             const activeCallerPhotoUrl = contactPhotos[activeCallerCleanUname];
             const audioWaveHeights = [32, 46, 62, 80, 64, 98, 72, 58, 86, 68, 44, 58];
 
+            // Real remote user internet speed synced from Firestore /usernames/{username}
+            // (matches the exact signal bars shown on the remote user's own website)
+            const remotePresenceInfo = contactPresenceMap[activeCallerCleanUname];
+            const remoteCallerNetworkQuality: NetworkQuality =
+              remotePresenceInfo?.networkQuality ||
+              (callStatus === 'connected'
+                ? adaptiveCallProfile === 'ultralow'
+                  ? 'weak'
+                  : adaptiveCallProfile === 'lowdata'
+                  ? 'medium'
+                  : 'excellent'
+                : isUsernameOnline(selectedContact.username)
+                ? 'excellent'
+                : 'weak');
+
+            // Dialing / Calling / Ringing / Timer label below the equalizer bars:
+            // - 0 to <5s: 'Dialing...'
+            // - 5 to <15s (next 10s): 'Calling...'
+            // - 15 to <18s: 'Ringing...'
+            // - 18s+: cycles every 3 seconds through 'Dialing...' -> 'Calling...' -> 'Ringing...'
+            // - As soon as call connects: turns into live Timer (00:00, 00:01...)
+            const getRingingCycleLabel = (): string => {
+              if (ringingElapsedSeconds < 5) {
+                return 'Dialing...';
+              }
+              if (ringingElapsedSeconds < 15) {
+                return 'Calling...';
+              }
+              const cycleSlot = Math.floor((ringingElapsedSeconds - 15) / 3) % 3;
+              if (cycleSlot === 0) return 'Ringing...';
+              if (cycleSlot === 1) return 'Dialing...';
+              return 'Calling...';
+            };
+
+            const bottomCallStageLabel =
+              callStatus === 'connected'
+                ? formatCallDuration(callSeconds)
+                : callStatus === 'failed'
+                ? 'Call Failed'
+                : getRingingCycleLabel();
+
             return (
               <motion.div
                 key="screen-audio"
@@ -7935,95 +8115,77 @@ function LetsTalkAppContent() {
               >
                 {/* Inner Full-Screen Container */}
                 <div className="relative z-10 w-full max-w-md mx-auto flex-1 flex flex-col justify-between px-4 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))]">
-                  {/* Top Header Area:
-                      Row 1: Left [Unboxed P2P / HD Voice / Low-Data Mode] and Right [Unboxed Dialing... / Timer] on the exact same horizontal line
-                      Row 2: Unboxed live Network Speed indicator directly below the right-side Dialing... / Timer */}
-                  <div className="pt-1 flex flex-col">
-                    <div className="flex items-center justify-between gap-2 flex-nowrap">
-                      {/* 1. Left Side: Unboxed P2P / HD Voice / Low-Data / Ultra-Low Data Status */}
-                      <div
-                        className={`inline-flex items-center gap-1.5 transition-colors shrink-0 ${
-                          callStatus === 'failed'
-                            ? 'text-rose-600'
-                            : 'text-emerald-600'
-                        }`}
-                      >
-                        {callStatus === 'failed' ? (
-                          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
-                        ) : (
-                          <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-                        )}
-                        <span className="text-xs sm:text-[13px] leading-none font-bold tracking-tight whitespace-nowrap">
-                          {callStatus === 'connected'
-                            ? adaptiveCallProfile === 'ultralow'
-                              ? 'Connected • Ultra-Low Data'
-                              : adaptiveCallProfile === 'lowdata'
-                              ? 'Connected • Low-Data Mode'
-                              : 'Connected • HD Voice'
-                            : callStatus === 'failed'
-                            ? 'Call Not Connected'
-                            : 'Ringing • P2P Direct...'}
-                        </span>
-                      </div>
-
-                      {/* 2. Right Side: Unboxed Dialing... / Timer aligned on the exact same horizontal line */}
-                      <div className="inline-flex items-center gap-1.5 text-slate-700 shrink-0">
-                        <svg
-                          viewBox="0 0 24 24"
-                          className="w-3.5 h-3.5 text-slate-500 shrink-0"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <circle cx="12" cy="12" r="9" />
-                          <polyline points="12 7 12 12 15 14" />
-                        </svg>
-                        <span className="font-mono tabular-nums text-xs sm:text-[13px] leading-none font-bold tracking-tight whitespace-nowrap">
-                          {callStatus === 'connected'
-                            ? formatCallDuration(callSeconds)
-                            : callStatus === 'failed'
-                            ? 'Failed'
-                            : 'Dialing...'}
-                        </span>
-                      </div>
+                  {/* Top Header Row:
+                      Left [Unboxed P2P / HD Voice / Low-Data Mode] and Right [Unboxed Local Network Speed]
+                      aligned on the exact same horizontal center line */}
+                  <div className="pt-1 flex items-center justify-between gap-2 flex-nowrap">
+                    {/* 1. Left Side: Unboxed P2P / HD Voice / Low-Data / Ultra-Low Data Status */}
+                    <div
+                      className={`inline-flex items-center gap-1.5 transition-colors shrink-0 ${
+                        callStatus === 'failed'
+                          ? 'text-rose-600'
+                          : 'text-emerald-600'
+                      }`}
+                    >
+                      {callStatus === 'failed' ? (
+                        <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                      ) : (
+                        <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                      )}
+                      <span className="text-xs sm:text-[13px] leading-none font-bold tracking-tight whitespace-nowrap">
+                        {callStatus === 'connected'
+                          ? adaptiveCallProfile === 'ultralow'
+                            ? 'Connected • Ultra-Low Data'
+                            : adaptiveCallProfile === 'lowdata'
+                            ? 'Connected • Low-Data Mode'
+                            : 'Connected • HD Voice'
+                          : callStatus === 'failed'
+                          ? 'Call Not Connected'
+                          : 'Ringing • P2P Direct...'}
+                      </span>
                     </div>
 
-                    {/* 3. Unboxed Network Speed Indicator directly below the right-side Dialing/Timer */}
-                    <div className="flex justify-end mt-1.5">
-                      <div
-                        aria-label={`Network status: ${networkBarConfig.label}`}
-                        className="inline-flex items-center gap-1.5 select-none pointer-events-none"
-                      >
-                        <DynamicSignalBarsIcon quality={networkQuality} />
-                        <span className={`text-xs leading-none font-bold tracking-tight whitespace-nowrap ${networkBarConfig.textClass}`}>
-                          {networkQuality === 'excellent'
-                            ? 'Fast'
-                            : networkQuality === 'medium'
-                            ? 'Good'
-                            : 'Slow'}
-                        </span>
-                      </div>
+                    {/* 2. Right Side: Unboxed Local Network Speed Indicator on the exact same horizontal center line */}
+                    <div
+                      aria-label={`Network status: ${networkBarConfig.label}`}
+                      className="inline-flex items-center gap-1.5 select-none pointer-events-none shrink-0"
+                    >
+                      <DynamicSignalBarsIcon quality={networkQuality} />
+                      <span className={`text-xs sm:text-[13px] leading-none font-bold tracking-tight whitespace-nowrap ${networkBarConfig.textClass}`}>
+                        {networkQuality === 'excellent'
+                          ? 'Fast'
+                          : networkQuality === 'medium'
+                          ? 'Good'
+                          : 'Slow'}
+                      </span>
                     </div>
                   </div>
 
-                  {/* Center Stage: Clean Avatar, Name, @username, Equalizer Bars & Status */}
+                  {/* Center Stage: Clean Avatar with Remote User's Real Signal Bars on Bottom Border, Name, @username, Equalizer Bars & Dialing/Calling/Ringing/Timer */}
                   <div className="my-auto py-3 flex flex-col items-center text-center">
-                    <div className="p-1 rounded-full border-2 border-blue-100 bg-white shadow-sm">
-                      {activeCallerPhotoUrl ? (
-                        <img
-                          src={activeCallerPhotoUrl}
-                          alt={selectedContact.name}
-                          referrerPolicy="no-referrer"
-                          className="w-28 h-28 sm:w-32 sm:h-32 rounded-full object-cover"
-                        />
-                      ) : (
-                        <div className="w-28 h-28 sm:w-32 sm:h-32 rounded-full bg-[#0066FF] text-white font-bold text-5xl leading-none flex items-center justify-center">
-                          {selectedContact.initial}
-                        </div>
-                      )}
+                    <div className="relative inline-flex items-center justify-center">
+                      <div className="p-1 rounded-full border-2 border-blue-100 bg-white shadow-sm">
+                        {activeCallerPhotoUrl ? (
+                          <img
+                            src={activeCallerPhotoUrl}
+                            alt={selectedContact.name}
+                            referrerPolicy="no-referrer"
+                            className="w-28 h-28 sm:w-32 sm:h-32 rounded-full object-cover"
+                          />
+                        ) : (
+                          <div className="w-28 h-28 sm:w-32 sm:h-32 rounded-full bg-[#0066FF] text-white font-bold text-5xl leading-none flex items-center justify-center">
+                            {selectedContact.initial}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Remote User's Real Internet Speed Signal Bars (4 bars only, half on DP & half on outer borderline) */}
+                      <div
+                        aria-label={`Remote user network quality: ${remoteCallerNetworkQuality}`}
+                        className="absolute -bottom-[6px] left-1/2 -translate-x-1/2 z-20 pointer-events-none select-none"
+                      >
+                        <DpBottomSignalBarsIcon quality={remoteCallerNetworkQuality} />
+                      </div>
                     </div>
 
                     {/* Contact Display Name */}
@@ -8074,15 +8236,32 @@ function LetsTalkAppContent() {
                       })}
                     </div>
 
-                    {/* Call Sub-Status Label Below Equalizer Bars */}
-                    <div className="mt-3 text-base font-semibold text-slate-600">
-                      {callStatus === 'connected'
-                        ? isMuted
-                          ? 'Microphone Muted'
-                          : 'Connected'
-                        : callStatus === 'failed'
-                        ? 'Call Failed'
-                        : 'Calling...'}
+                    {/* Unboxed Dialing / Calling / Ringing / Timer Showbar Below Equalizer Bars */}
+                    <div className="mt-3.5 inline-flex items-center justify-center gap-1.5 text-slate-700">
+                      <svg
+                        viewBox="0 0 24 24"
+                        className="w-4 h-4 text-slate-500 shrink-0"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <circle cx="12" cy="12" r="9" />
+                        <polyline points="12 7 12 12 15 14" />
+                      </svg>
+                      <span
+                        className={`text-base font-bold tracking-tight whitespace-nowrap ${
+                          callStatus === 'connected'
+                            ? 'font-mono tabular-nums text-slate-800'
+                            : callStatus === 'failed'
+                            ? 'text-rose-600'
+                            : 'text-slate-600'
+                        }`}
+                      >
+                        {bottomCallStageLabel}
+                      </span>
                     </div>
                   </div>
 

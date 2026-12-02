@@ -34,7 +34,7 @@ service cloud.firestore {
     // Validation Blueprint: UsernameClaim (/usernames/{username})
     function isValidUsernameClaim(data, usernameParam) {
       return data.keys().hasAll(['uid', 'username', 'displayName', 'createdAt'])
-        && data.keys().hasOnly(['uid', 'username', 'displayName', 'createdAt', 'photoUrl', 'isOnline', 'lastSeenAt'])
+        && data.keys().hasOnly(['uid', 'username', 'displayName', 'createdAt', 'photoUrl', 'isOnline', 'lastSeenAt', 'networkQuality'])
         && data.uid is string
         && data.uid.size() >= 1
         && data.uid.size() <= 128
@@ -51,6 +51,7 @@ service cloud.firestore {
         && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
         && (!('isOnline' in data) || data.isOnline is bool)
         && (!('lastSeenAt' in data) || data.lastSeenAt is timestamp)
+        && (!('networkQuality' in data) || (data.networkQuality is string && (data.networkQuality == 'excellent' || data.networkQuality == 'medium' || data.networkQuality == 'weak')))
         && data.createdAt is timestamp;
     }
 
@@ -434,7 +435,7 @@ service cloud.firestore {
         && incoming().username == existing().username
         && incoming().createdAt == existing().createdAt
         && (!('lastSeenAt' in incoming()) || incoming().lastSeenAt == request.time)
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'isOnline', 'lastSeenAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'isOnline', 'lastSeenAt', 'networkQuality']);
 
       allow delete: if isVerifiedUser()
         && isValidUsernameId(username)

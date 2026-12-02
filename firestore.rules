@@ -770,7 +770,6 @@ service cloud.firestore {
           && isValidId(roomId)
           && isValidId(messageId)
           && (existing().user1Uid == request.auth.uid || existing().user2Uid == request.auth.uid)
-          && (existing().isVanish == true || existing().senderUid != request.auth.uid)
           && exists(/databases/$(database)/documents/chats/$(roomId));
       }
     }

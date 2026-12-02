@@ -80,6 +80,8 @@ import {
   Music,
   Play,
   Square,
+  Reply,
+  Trash2,
 } from 'lucide-react';
 
 type BottomTab = 'home' | 'profile' | 'contacts' | 'talkie' | 'chat';
@@ -115,6 +117,13 @@ interface CallHistoryItem {
   timeLabel: string;
 }
 
+interface ChatMessageReply {
+  id: string;
+  sender: 'me' | 'them';
+  senderName: string;
+  text: string;
+}
+
 interface ChatMessage {
   id: string;
   sender: 'me' | 'them';
@@ -123,6 +132,9 @@ interface ChatMessage {
   attachmentUrl?: string;
   attachmentName?: string;
   attachmentType?: 'image' | 'video' | 'file';
+  replyTo?: ChatMessageReply;
+  myReaction?: string;
+  theirReaction?: string;
 }
 
 interface DirectoryUser {
@@ -703,6 +715,9 @@ function saveChatThreads(threads: Record<string, ChatMessage[]>) {
         time: m.time,
         ...(m.attachmentName ? { attachmentName: m.attachmentName } : {}),
         ...(m.attachmentType ? { attachmentType: m.attachmentType } : {}),
+        ...(m.replyTo ? { replyTo: m.replyTo } : {}),
+        ...(m.myReaction ? { myReaction: m.myReaction } : {}),
+        ...(m.theirReaction ? { theirReaction: m.theirReaction } : {}),
       }));
     });
     localStorage.setItem(CHAT_THREADS_STORAGE_KEY, JSON.stringify(sanitized));
@@ -1296,6 +1311,22 @@ function LetsTalkAppContent() {
   >({});
   const [activeChatContact, setActiveChatContact] = useState<ContactItem | null>(null);
   const [chatInputText, setChatInputText] = useState('');
+  const [replyingToMessage, setReplyingToMessage] = useState<ChatMessage | null>(null);
+  const [activeActionMessage, setActiveActionMessage] = useState<ChatMessage | null>(null);
+  const [swipingMsgId, setSwipingMsgId] = useState<string | null>(null);
+  const [swipeOffsetPx, setSwipeOffsetPx] = useState<number>(0);
+  const msgTouchRef = useRef<{
+    id: string;
+    msg: ChatMessage;
+    startX: number;
+    startY: number;
+    moved: boolean;
+    swiping: boolean;
+    lastDx: number;
+  } | null>(null);
+  const msgLongPressTimerRef = useRef<number | null>(null);
+  const [chatCloudSearchedUser, setChatCloudSearchedUser] = useState<DirectoryUser | null>(null);
+  const [isSearchingChatCloudUser, setIsSearchingChatCloudUser] = useState(false);
   const [isVanishMode, setIsVanishMode] = useState(false);
   const [vanishMessages, setVanishMessages] = useState<ChatMessage[]>([]);
   const [vanishPullPx, setVanishPullPx] = useState(0);
@@ -1328,7 +1359,7 @@ function LetsTalkAppContent() {
   const contactDetailScrollRef = useRef<HTMLDivElement | null>(null);
   const [expandedContactId, setExpandedContactId] = useState<string | null>(null);
   const [detailContactUsername, setDetailContactUsername] = useState<string | null>(null);
-  const [contactDetailReturnTab, setContactDetailReturnTab] = useState<'home' | 'contacts'>('contacts');
+  const [contactDetailReturnTab, setContactDetailReturnTab] = useState<'home' | 'contacts' | 'chat'>('contacts');
   const [isEditingContactName, setIsEditingContactName] = useState(false);
   const [contactNameDraft, setContactNameDraft] = useState('');
   const [isSavingContactName, setIsSavingContactName] = useState(false);
@@ -1964,6 +1995,69 @@ function LetsTalkAppContent() {
       clearTimeout(timer);
     };
   }, [cleanAddQuery, activeScreen, firebaseUser]);
+
+  // 4b. Live search lookup in Cloud `/usernames/{cleanChatSearchQuery}` when searching in the Chat Tab
+  // Allows anyone to search any @username directly in the Chat tab and message them without saving to contacts
+  const cleanChatSearchQuery = sanitizeUsername(chatSearchQuery);
+
+  useEffect(() => {
+    if (
+      activeTab !== 'chat' ||
+      cleanChatSearchQuery.length < 3 ||
+      cleanChatSearchQuery === sanitizeUsername(myUsername)
+    ) {
+      setChatCloudSearchedUser(null);
+      setIsSearchingChatCloudUser(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsSearchingChatCloudUser(true);
+
+    const timer = setTimeout(async () => {
+      try {
+        const snap = await getDoc(doc(db, 'usernames', cleanChatSearchQuery));
+        if (cancelled) return;
+        if (snap.exists()) {
+          const data = snap.data();
+          const url = String(data?.photoUrl || '').trim();
+          if (url) {
+            setContactPhotos((prev) =>
+              prev[cleanChatSearchQuery] === url ? prev : { ...prev, [cleanChatSearchQuery]: url }
+            );
+          }
+          const dirName = String(
+            data?.displayName || formatDisplayNameFromUsername(cleanChatSearchQuery)
+          ).trim();
+          if (dirName) {
+            setContactDirectoryNames((prev) =>
+              prev[cleanChatSearchQuery] === dirName
+                ? prev
+                : { ...prev, [cleanChatSearchQuery]: dirName }
+            );
+          }
+          setChatCloudSearchedUser({
+            username: cleanChatSearchQuery,
+            name: dirName || formatDisplayNameFromUsername(cleanChatSearchQuery),
+            avatarColor: 'bg-[#0066FF]',
+          });
+        } else {
+          setChatCloudSearchedUser(null);
+        }
+      } catch {
+        setChatCloudSearchedUser(null);
+      } finally {
+        if (!cancelled) {
+          setIsSearchingChatCloudUser(false);
+        }
+      }
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [cleanChatSearchQuery, activeTab, myUsername]);
 
   // Monitor real browser network connection quality automatically (unclickable live indicator)
   useEffect(() => {
@@ -3888,6 +3982,8 @@ function LetsTalkAppContent() {
     setExpandedContactId(null);
     setShowDetailMenu(false);
     setIsSearchSheetOpen(false);
+    setReplyingToMessage(null);
+    setActiveActionMessage(null);
     setActiveChatContact(contact);
     setSelectedContact(contact);
     setActiveScreen('main');
@@ -3917,8 +4013,59 @@ function LetsTalkAppContent() {
     saveChatThreads(chatThreads);
   }, [chatThreads]);
 
+  // Decode relayed chat payload (supports normal messages, replies, emoji reactions, and both-side unsend)
+  const decodeRelayedChatPayload = (
+    rawText: string
+  ):
+    | { kind: 'message'; text: string; replyTo?: ChatMessageReply }
+    | { kind: 'react'; targetId: string; emoji: string }
+    | { kind: 'unsend'; targetId: string } => {
+    if (rawText.startsWith('__LT_CTRL__:')) {
+      try {
+        const parsed = JSON.parse(rawText.slice('__LT_CTRL__:'.length));
+        if (parsed && parsed.ctrl === 'unsend' && parsed.targetId) {
+          return { kind: 'unsend', targetId: String(parsed.targetId) };
+        }
+        if (parsed && parsed.ctrl === 'react' && parsed.targetId) {
+          return {
+            kind: 'react',
+            targetId: String(parsed.targetId),
+            emoji: String(parsed.emoji || ''),
+          };
+        }
+      } catch {
+        // Fallback if malformed
+      }
+    }
+    if (rawText.startsWith('__LT_REPLY__:')) {
+      const nlIdx = rawText.indexOf('\n');
+      if (nlIdx !== -1) {
+        try {
+          const headerJson = rawText.slice('__LT_REPLY__:'.length, nlIdx);
+          const replyParsed = JSON.parse(headerJson);
+          const bodyText = rawText.slice(nlIdx + 1);
+          if (replyParsed && replyParsed.id && typeof replyParsed.text === 'string') {
+            return {
+              kind: 'message',
+              text: bodyText,
+              replyTo: {
+                id: String(replyParsed.id),
+                sender: replyParsed.sender === 'me' ? 'them' : 'me',
+                senderName: String(replyParsed.senderName || 'Message'),
+                text: String(replyParsed.text),
+              },
+            };
+          }
+        } catch {
+          // Fallback to normal message
+        }
+      }
+    }
+    return { kind: 'message', text: rawText };
+  };
+
   // WhatsApp-style Relay-and-Delete helper:
-  // Saves incoming relayed messages permanently to this device's localStorage,
+  // Saves incoming relayed messages (or applies reactions / both-sides unsend) permanently to this device's localStorage,
   // then immediately deletes the delivered relay envelopes from Firestore so server storage stays near zero.
   const ingestAndPurgeRelayedMessages = (
     roomId: string,
@@ -3936,29 +4083,96 @@ function LetsTalkAppContent() {
     const cleanPartner = sanitizeUsername(partnerUsername);
     if (!cleanPartner) return;
 
-    const toMerge: ChatMessage[] = relayedDocs.map(({ id, sender, text, time }) => ({
-      id,
-      sender,
-      text,
-      time,
-    }));
+    const normalMessagesToMerge: ChatMessage[] = [];
+    const unsendTargetIds = new Set<string>();
+    const reactUpdates: Array<{ targetId: string; emoji: string }> = [];
 
-    setChatThreads((prev) => {
-      const existing = prev[cleanPartner] || [];
-      const existingIds = new Set(existing.map((m) => m.id));
-      const newlyAdded = toMerge.filter((m) => !existingIds.has(m.id));
-      if (newlyAdded.length === 0) return prev;
-      if (newlyAdded.some((m) => m.sender === 'them')) {
-        markUnreadChatForUsername(cleanPartner);
+    relayedDocs.forEach((docItem) => {
+      const decoded = decodeRelayedChatPayload(docItem.text);
+      if (decoded.kind === 'unsend') {
+        if (docItem.senderUid !== firebaseUser.uid) {
+          unsendTargetIds.add(decoded.targetId);
+        }
+      } else if (decoded.kind === 'react') {
+        if (docItem.senderUid !== firebaseUser.uid) {
+          reactUpdates.push({ targetId: decoded.targetId, emoji: decoded.emoji });
+        }
+      } else {
+        normalMessagesToMerge.push({
+          id: docItem.id,
+          sender: docItem.sender,
+          text: decoded.text,
+          time: formatTimeWithAmPm(docItem.time),
+          ...(decoded.replyTo ? { replyTo: decoded.replyTo } : {}),
+        });
       }
-      const next = {
-        ...prev,
-        [cleanPartner]: [...existing, ...newlyAdded],
-      };
-      // Flush immediately to localStorage before deleting relay copies from Firestore
-      saveChatThreads(next);
-      return next;
     });
+
+    if (
+      normalMessagesToMerge.length > 0 ||
+      unsendTargetIds.size > 0 ||
+      reactUpdates.length > 0
+    ) {
+      setChatThreads((prev) => {
+        let thread = [...(prev[cleanPartner] || [])];
+        let changed = false;
+
+        if (unsendTargetIds.size > 0) {
+          const filtered = thread.filter((m) => !unsendTargetIds.has(m.id));
+          if (filtered.length !== thread.length) {
+            thread = filtered;
+            changed = true;
+          }
+        }
+
+        if (reactUpdates.length > 0) {
+          thread = thread.map((m) => {
+            const match = reactUpdates.find((r) => r.targetId === m.id);
+            if (!match) return m;
+            changed = true;
+            return {
+              ...m,
+              theirReaction: match.emoji || undefined,
+            };
+          });
+        }
+
+        if (normalMessagesToMerge.length > 0) {
+          const existingIds = new Set(thread.map((m) => m.id));
+          const newlyAdded = normalMessagesToMerge.filter(
+            (m) => !existingIds.has(m.id) && !unsendTargetIds.has(m.id)
+          );
+          if (newlyAdded.length > 0) {
+            if (newlyAdded.some((m) => m.sender === 'them')) {
+              markUnreadChatForUsername(cleanPartner);
+            }
+            thread = [...thread, ...newlyAdded];
+            changed = true;
+          }
+        }
+
+        if (!changed) return prev;
+        const next = {
+          ...prev,
+          [cleanPartner]: thread,
+        };
+        saveChatThreads(next);
+        return next;
+      });
+    }
+
+    if (unsendTargetIds.size > 0 || reactUpdates.length > 0) {
+      setVanishMessages((prev) => {
+        let next = prev.filter((m) => !unsendTargetIds.has(m.id));
+        if (reactUpdates.length > 0) {
+          next = next.map((m) => {
+            const match = reactUpdates.find((r) => r.targetId === m.id);
+            return match ? { ...m, theirReaction: match.emoji || undefined } : m;
+          });
+        }
+        return next;
+      });
+    }
 
     // Only the recipient deletes delivered relay messages from Firestore
     const incomingToPurge = relayedDocs.filter(
@@ -3976,9 +4190,9 @@ function LetsTalkAppContent() {
     }
   };
 
-  // Background WhatsApp-style inbox drainer:
-  // Whenever any chat room updates (on login or when a friend sends a message), pull undelivered
-  // messages into this device's localStorage and immediately wipe them from Firestore.
+  // Background WhatsApp-style inbox drainer + real-time message listener for ALL rooms (contacts + unsaved strangers):
+  // Whenever anyone messages our @username (even if we haven't saved them in contacts), pull undelivered
+  // messages in real time into this device's localStorage so their chat appears immediately in our Chat section!
   useEffect(() => {
     if (!firebaseUser) {
       setChatRoomPreviews({});
@@ -3987,49 +4201,54 @@ function LetsTalkAppContent() {
 
     const previews1: Record<string, { text: string; time: string }> = {};
     const previews2: Record<string, { text: string; time: string }> = {};
+    const roomMsgUnsubs = new Map<string, () => void>();
     const mergePreviews = () => setChatRoomPreviews({ ...previews1, ...previews2 });
 
-    const drainRoomInbox = async (
+    const ensureRoomMessagesListener = (
       roomId: string,
       roleField: 'user1Uid' | 'user2Uid',
       partnerUsername: string
     ) => {
-      // Skip background fetch if this chat window is already open (active listener handles it live)
-      if (activeChatRoomMetaRef.current?.roomId === roomId) return;
-      try {
-        const msgsSnap = await getDocs(
-          query(
-            collection(db, 'chats', roomId, 'messages'),
-            where(roleField, '==', firebaseUser.uid)
-          )
-        );
-        const allIncoming = msgsSnap.docs
-          .map((d) => {
-            const data = d.data();
-            const ts =
-              data.createdAt && typeof data.createdAt.toMillis === 'function'
-                ? data.createdAt.toMillis()
-                : Date.now();
-            return {
-              id: d.id,
-              sender: (data.senderUid === firebaseUser.uid ? 'me' : 'them') as 'me' | 'them',
-              senderUid: String(data.senderUid || ''),
-              text: String(data.text || ''),
-              time: String(data.timeLabel || ''),
-              isVanish: data.isVanish === true,
-              ts,
-            };
-          })
-          .filter((m) => m.senderUid !== firebaseUser.uid)
-          .sort((a, b) => a.ts - b.ts);
+      const key = `${roomId}_${roleField}`;
+      if (roomMsgUnsubs.has(key)) return;
 
-        const normalIncoming = allIncoming.filter((m) => !m.isVanish);
-        if (normalIncoming.length > 0) {
-          ingestAndPurgeRelayedMessages(roomId, partnerUsername, normalIncoming);
-        }
-      } catch {
-        // Ignore transient offline errors; messages will be drained next time user connects
-      }
+      const msgsQuery = query(
+        collection(db, 'chats', roomId, 'messages'),
+        where(roleField, '==', firebaseUser.uid)
+      );
+
+      const unsub = onSnapshot(
+        msgsQuery,
+        (msgsSnap) => {
+          const allIncoming = msgsSnap.docs
+            .map((d) => {
+              const data = d.data();
+              const ts =
+                data.createdAt && typeof data.createdAt.toMillis === 'function'
+                  ? data.createdAt.toMillis()
+                  : Date.now();
+              return {
+                id: d.id,
+                sender: (data.senderUid === firebaseUser.uid ? 'me' : 'them') as 'me' | 'them',
+                senderUid: String(data.senderUid || ''),
+                text: String(data.text || ''),
+                time: formatTimeWithAmPm(String(data.timeLabel || '')),
+                isVanish: data.isVanish === true,
+                ts,
+              };
+            })
+            .filter((m) => m.senderUid !== firebaseUser.uid)
+            .sort((a, b) => a.ts - b.ts);
+
+          const normalIncoming = allIncoming.filter((m) => !m.isVanish);
+          if (normalIncoming.length > 0) {
+            ingestAndPurgeRelayedMessages(roomId, partnerUsername, normalIncoming);
+          }
+        },
+        () => {}
+      );
+
+      roomMsgUnsubs.set(key, unsub);
     };
 
     const q1 = query(collection(db, 'chats'), where('user1Uid', '==', firebaseUser.uid));
@@ -4045,9 +4264,9 @@ function LetsTalkAppContent() {
           if (partner) {
             previews1[partner] = {
               text: String(data.lastMessageText || ''),
-              time: String(data.lastMessageTime || ''),
+              time: formatTimeWithAmPm(String(data.lastMessageTime || '')),
             };
-            void drainRoomInbox(d.id, 'user1Uid', partner);
+            ensureRoomMessagesListener(d.id, 'user1Uid', partner);
           }
         });
         mergePreviews();
@@ -4065,9 +4284,9 @@ function LetsTalkAppContent() {
           if (partner) {
             previews2[partner] = {
               text: String(data.lastMessageText || ''),
-              time: String(data.lastMessageTime || ''),
+              time: formatTimeWithAmPm(String(data.lastMessageTime || '')),
             };
-            void drainRoomInbox(d.id, 'user2Uid', partner);
+            ensureRoomMessagesListener(d.id, 'user2Uid', partner);
           }
         });
         mergePreviews();
@@ -4078,6 +4297,8 @@ function LetsTalkAppContent() {
     return () => {
       unsub1();
       unsub2();
+      roomMsgUnsubs.forEach((unsub) => unsub());
+      roomMsgUnsubs.clear();
     };
   }, [firebaseUser]);
 
@@ -4124,6 +4345,46 @@ function LetsTalkAppContent() {
     return roomRef;
   };
 
+  const getOrResolveChatRoomMeta = async (partnerUsername: string) => {
+    const cleanPartnerUname = sanitizeUsername(partnerUsername);
+    const cleanMyUname = sanitizeUsername(myUsername);
+    if (!firebaseUser || cleanMyUname.length < 3 || cleanPartnerUname.length < 3) return null;
+
+    if (
+      activeChatRoomMetaRef.current &&
+      activeChatRoomMetaRef.current.partnerUsername === cleanPartnerUname
+    ) {
+      return activeChatRoomMetaRef.current;
+    }
+
+    try {
+      const partnerSnap = await getDoc(doc(db, 'usernames', cleanPartnerUname));
+      if (!partnerSnap.exists() || !partnerSnap.data()?.uid) return null;
+      const partnerUid = String(partnerSnap.data().uid);
+      if (partnerUid === firebaseUser.uid) return null;
+
+      const isUser1 = firebaseUser.uid < partnerUid;
+      const user1Uid = isUser1 ? firebaseUser.uid : partnerUid;
+      const user2Uid = isUser1 ? partnerUid : firebaseUser.uid;
+      const user1Username = isUser1 ? cleanMyUname : cleanPartnerUname;
+      const user2Username = isUser1 ? cleanPartnerUname : cleanMyUname;
+      const roomId = `${user1Uid}_${user2Uid}`;
+
+      const meta = {
+        roomId,
+        user1Uid,
+        user2Uid,
+        user1Username,
+        user2Username,
+        partnerUsername: cleanPartnerUname,
+      };
+      activeChatRoomMetaRef.current = meta;
+      return meta;
+    } catch {
+      return null;
+    }
+  };
+
   const toggleVanishMode = async (nextState: boolean) => {
     playTapSound(nextState ? 620 : 880, nextState ? 980 : 660);
     setVanishPullPx(0);
@@ -4155,12 +4416,16 @@ function LetsTalkAppContent() {
       activeChatRoomMetaRef.current = null;
       setIsVanishMode(false);
       setVanishPullPx(0);
+      setReplyingToMessage(null);
+      setActiveActionMessage(null);
       return;
     }
 
     setIsVanishMode(false);
     setVanishMessages([]);
     setVanishPullPx(0);
+    setReplyingToMessage(null);
+    setActiveActionMessage(null);
     vanishMessageIdsRef.current = [];
     clearUnreadChatForUsername(activeChatContact.username);
 
@@ -4237,7 +4502,7 @@ function LetsTalkAppContent() {
                   sender: (data.senderUid === firebaseUser.uid ? 'me' : 'them') as 'me' | 'them',
                   senderUid: String(data.senderUid || ''),
                   text: String(data.text || ''),
-                  time: String(data.timeLabel || ''),
+                  time: formatTimeWithAmPm(String(data.timeLabel || '')),
                   isVanish: data.isVanish === true,
                   ts,
                 };
@@ -4247,9 +4512,20 @@ function LetsTalkAppContent() {
             const permanentDocs = docs.filter((m) => !m.isVanish);
             const tempVanishDocs = docs.filter((m) => m.isVanish);
             vanishMessageIdsRef.current = tempVanishDocs.map((m) => m.id);
-            setVanishMessages(
-              tempVanishDocs.map(({ id, sender, text, time }) => ({ id, sender, text, time }))
-            );
+            const parsedVanish: ChatMessage[] = [];
+            tempVanishDocs.forEach(({ id, sender, text, time }) => {
+              const decoded = decodeRelayedChatPayload(text);
+              if (decoded.kind === 'message') {
+                parsedVanish.push({
+                  id,
+                  sender,
+                  text: decoded.text,
+                  time,
+                  ...(decoded.replyTo ? { replyTo: decoded.replyTo } : {}),
+                });
+              }
+            });
+            setVanishMessages(parsedVanish);
 
             // Merge incoming relayed messages into local device storage and purge delivered copies from Firestore
             if (permanentDocs.length > 0) {
@@ -4280,21 +4556,47 @@ function LetsTalkAppContent() {
 
   const handleSendChatMessage = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    const trimmed = chatInputText.trim().slice(0, 4000);
+    const trimmed = chatInputText.trim().slice(0, 3600);
     if (!trimmed) return;
 
     playTapSound();
     const uname = sanitizeUsername(currentChatPartner.username);
-    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const nowTime = new Date().toLocaleTimeString('en-US', {
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    });
     const msgId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    const replyObj: ChatMessageReply | undefined = replyingToMessage
+      ? {
+          id: replyingToMessage.id,
+          sender: replyingToMessage.sender,
+          senderName:
+            replyingToMessage.sender === 'me'
+              ? myName || 'You'
+              : currentChatPartner.name,
+          text: (
+            replyingToMessage.text ||
+            `Shared ${replyingToMessage.attachmentType || 'attachment'}`
+          ).slice(0, 140),
+        }
+      : undefined;
+
     const myMsg: ChatMessage = {
       id: msgId,
       sender: 'me',
       text: trimmed,
       time: nowTime,
+      ...(replyObj ? { replyTo: replyObj } : {}),
     };
 
+    const relayText = replyObj
+      ? `__LT_REPLY__:${JSON.stringify(replyObj)}\n${trimmed}`.slice(0, 4000)
+      : trimmed;
+
     setChatInputText('');
+    setReplyingToMessage(null);
     if (chatTextareaRef.current) {
       chatTextareaRef.current.style.height = 'auto';
     }
@@ -4302,7 +4604,7 @@ function LetsTalkAppContent() {
     if (isVanishMode) {
       // Temporary Vanish Mode message: NEVER written to permanent chatThreads or localStorage
       setVanishMessages((prev) => [...prev, myMsg]);
-      const meta = activeChatRoomMetaRef.current;
+      const meta = await getOrResolveChatRoomMeta(uname);
       if (meta && firebaseUser) {
         try {
           await ensureChatRoomCreated(meta);
@@ -4311,7 +4613,7 @@ function LetsTalkAppContent() {
             user1Uid: meta.user1Uid,
             user2Uid: meta.user2Uid,
             senderUid: firebaseUser.uid,
-            text: trimmed,
+            text: relayText,
             timeLabel: nowTime,
             isVanish: true,
             createdAt: serverTimestamp(),
@@ -4335,7 +4637,7 @@ function LetsTalkAppContent() {
       return next;
     });
 
-    const meta = activeChatRoomMetaRef.current;
+    const meta = await getOrResolveChatRoomMeta(uname);
     if (meta && firebaseUser) {
       try {
         const roomRef = await ensureChatRoomCreated(meta);
@@ -4343,7 +4645,7 @@ function LetsTalkAppContent() {
           user1Uid: meta.user1Uid,
           user2Uid: meta.user2Uid,
           senderUid: firebaseUser.uid,
-          text: trimmed,
+          text: relayText,
           timeLabel: nowTime,
           isVanish: false,
           createdAt: serverTimestamp(),
@@ -4359,13 +4661,134 @@ function LetsTalkAppContent() {
     }
   };
 
+  const handleReactToChatMessage = async (msg: ChatMessage, emoji: string) => {
+    const uname = sanitizeUsername(currentChatPartner.username);
+    const nextEmoji = msg.myReaction === emoji ? '' : emoji;
+    setActiveActionMessage(null);
+
+    if (isVanishMode) {
+      setVanishMessages((prev) =>
+        prev.map((m) => (m.id === msg.id ? { ...m, myReaction: nextEmoji || undefined } : m))
+      );
+    } else {
+      setChatThreads((prev) => {
+        const next = {
+          ...prev,
+          [uname]: (prev[uname] || []).map((m) =>
+            m.id === msg.id ? { ...m, myReaction: nextEmoji || undefined } : m
+          ),
+        };
+        saveChatThreads(next);
+        return next;
+      });
+    }
+
+    const meta = await getOrResolveChatRoomMeta(uname);
+    if (meta && firebaseUser) {
+      try {
+        const roomRef = await ensureChatRoomCreated(meta);
+        const ctrlId = `ctrl_react_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const nowTime = new Date().toLocaleTimeString('en-US', {
+          hour: 'numeric',
+          minute: '2-digit',
+          hour12: true,
+        });
+        await setDoc(doc(db, 'chats', meta.roomId, 'messages', ctrlId), {
+          user1Uid: meta.user1Uid,
+          user2Uid: meta.user2Uid,
+          senderUid: firebaseUser.uid,
+          text: `__LT_CTRL__:${JSON.stringify({ ctrl: 'react', targetId: msg.id, emoji: nextEmoji })}`,
+          timeLabel: nowTime,
+          isVanish: false,
+          createdAt: serverTimestamp(),
+        });
+        await updateDoc(roomRef, {
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Ignore transient reaction relay errors
+      }
+    }
+  };
+
+  const handleDeleteChatMessageForMe = (msg: ChatMessage) => {
+    const uname = sanitizeUsername(currentChatPartner.username);
+    setActiveActionMessage(null);
+    if (replyingToMessage?.id === msg.id) {
+      setReplyingToMessage(null);
+    }
+    if (isVanishMode) {
+      setVanishMessages((prev) => prev.filter((m) => m.id !== msg.id));
+    } else {
+      setChatThreads((prev) => {
+        const next = {
+          ...prev,
+          [uname]: (prev[uname] || []).filter((m) => m.id !== msg.id),
+        };
+        saveChatThreads(next);
+        return next;
+      });
+    }
+  };
+
+  const handleDeleteChatMessageBothSides = async (msg: ChatMessage) => {
+    const uname = sanitizeUsername(currentChatPartner.username);
+    handleDeleteChatMessageForMe(msg);
+
+    const meta = await getOrResolveChatRoomMeta(uname);
+    if (meta && firebaseUser) {
+      try {
+        const roomRef = await ensureChatRoomCreated(meta);
+        // Also delete the original relay document if it hasn't been drained yet
+        deleteDoc(doc(db, 'chats', meta.roomId, 'messages', msg.id)).catch(() => {});
+
+        const ctrlId = `ctrl_unsend_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const nowTime = new Date().toLocaleTimeString('en-US', {
+          hour: 'numeric',
+          minute: '2-digit',
+          hour12: true,
+        });
+        await setDoc(doc(db, 'chats', meta.roomId, 'messages', ctrlId), {
+          user1Uid: meta.user1Uid,
+          user2Uid: meta.user2Uid,
+          senderUid: firebaseUser.uid,
+          text: `__LT_CTRL__:${JSON.stringify({ ctrl: 'unsend', targetId: msg.id })}`,
+          timeLabel: nowTime,
+          isVanish: false,
+          createdAt: serverTimestamp(),
+        });
+        await updateDoc(roomRef, {
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Ignore transient unsend relay errors
+      }
+    }
+  };
+
+  const handleClearChatThread = (username: string) => {
+    const clean = sanitizeUsername(username);
+    if (!clean) return;
+    setChatThreads((prev) => {
+      const next = { ...prev };
+      delete next[clean];
+      saveChatThreads(next);
+      return next;
+    });
+    setShowDetailMenu(false);
+  };
+
   const handleFileShareChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     playTapSound();
     const uname = sanitizeUsername(currentChatPartner.username);
-    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const nowTime = new Date().toLocaleTimeString('en-US', {
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    });
     const isImage = file.type.startsWith('image/');
     const isVideo = file.type.startsWith('video/');
     const objectUrl = URL.createObjectURL(file);
@@ -4498,7 +4921,7 @@ function LetsTalkAppContent() {
 
   const openContactDetail = (
     contact: ContactItem,
-    returnTab: 'home' | 'contacts' = 'contacts'
+    returnTab: 'home' | 'contacts' | 'chat' = 'contacts'
   ) => {
     playTapSound();
     const clean = sanitizeUsername(contact.username);
@@ -6892,30 +7315,98 @@ function LetsTalkAppContent() {
                 </button>
               </div>
 
-              {allChatContactsList.length > 0 && (
-                <div className="w-full rounded-2xl bg-[#F8FAFF] border border-blue-100 focus-within:border-[#0066FF] focus-within:bg-white px-3.5 sm:px-4 py-2.5 flex items-center justify-between gap-2.5 transition-colors">
-                  <Search className="w-4 h-4 text-[#0066FF] shrink-0" />
-                  <input
-                    type="text"
-                    value={chatSearchQuery}
-                    onChange={(e) => setChatSearchQuery(e.target.value)}
-                    placeholder="Search chats..."
-                    className="flex-1 min-w-0 bg-transparent text-sm font-semibold text-[#111827] placeholder:text-[#64748B] focus:outline-none"
-                  />
-                  {chatSearchQuery && (
-                    <button
-                      type="button"
-                      onClick={() => setChatSearchQuery('')}
-                      aria-label="Clear chat search"
-                      className="w-6 h-6 rounded-full bg-blue-50 hover:bg-blue-100 text-[#0066FF] flex items-center justify-center shrink-0 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-              )}
+              <div className="w-full rounded-2xl bg-[#F8FAFF] border border-blue-100 focus-within:border-[#0066FF] focus-within:bg-white px-3.5 sm:px-4 py-2.5 flex items-center justify-between gap-2.5 transition-colors">
+                <Search className="w-4 h-4 text-[#0066FF] shrink-0" />
+                <input
+                  type="text"
+                  value={chatSearchQuery}
+                  onChange={(e) => setChatSearchQuery(e.target.value)}
+                  placeholder="Search chats or type @username to message anyone..."
+                  className="flex-1 min-w-0 bg-transparent text-sm font-semibold text-[#111827] placeholder:text-[#64748B] focus:outline-none"
+                />
+                {chatSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setChatSearchQuery('')}
+                    aria-label="Clear chat search"
+                    className="w-6 h-6 rounded-full bg-blue-50 hover:bg-blue-100 text-[#0066FF] flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
 
-              {allChatContactsList.length === 0 ? (
+              {/* Direct Global @username Search Result in Chat Tab (Message anyone even if not saved in contacts!) */}
+              {cleanChatSearchQuery.length >= 3 &&
+                !filteredChatContactsList.some(
+                  (c) => sanitizeUsername(c.username) === cleanChatSearchQuery
+                ) && (
+                  <div className="space-y-2">
+                    {isSearchingChatCloudUser ? (
+                      <div className="bg-white rounded-[20px] px-4 py-3.5 border border-blue-100 flex items-center gap-2.5 text-xs font-bold text-[#0066FF]">
+                        <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+                        <span>Searching @{cleanChatSearchQuery} on LetsTalk...</span>
+                      </div>
+                    ) : (
+                      chatCloudSearchedUser && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const directContact: ContactItem = {
+                              id: chatCloudSearchedUser.username,
+                              name: chatCloudSearchedUser.name,
+                              username: chatCloudSearchedUser.username,
+                              initial:
+                                chatCloudSearchedUser.name.charAt(0).toUpperCase() ||
+                                chatCloudSearchedUser.username.charAt(0).toUpperCase() ||
+                                'U',
+                              avatarColor: chatCloudSearchedUser.avatarColor,
+                            };
+                            openChatWithContact(directContact);
+                          }}
+                          className="w-full text-left bg-white hover:bg-[#F8FAFF] rounded-[20px] px-4 py-3.5 border border-blue-200 flex items-center justify-between gap-3 transition-colors cursor-pointer"
+                        >
+                          <div className="flex items-center gap-3.5 min-w-0">
+                            <div className="relative shrink-0">
+                              {contactPhotos[chatCloudSearchedUser.username] ? (
+                                <img
+                                  src={contactPhotos[chatCloudSearchedUser.username]}
+                                  alt={chatCloudSearchedUser.name}
+                                  referrerPolicy="no-referrer"
+                                  className="w-12 h-12 rounded-full object-cover border border-blue-100"
+                                />
+                              ) : (
+                                <div className="w-12 h-12 rounded-full bg-[#0066FF] text-white font-bold text-xl flex items-center justify-center">
+                                  {chatCloudSearchedUser.name.charAt(0).toUpperCase() || 'U'}
+                                </div>
+                              )}
+                              {isUsernameOnline(chatCloudSearchedUser.username) && (
+                                <span className="absolute bottom-0 right-0 w-3.5 h-3.5 rounded-full bg-[#22C55E] border-2 border-white" />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-base font-bold text-[#111827] truncate">
+                                {chatCloudSearchedUser.name}
+                              </div>
+                              <div className="text-xs font-mono font-semibold text-[#0066FF] truncate">
+                                @{chatCloudSearchedUser.username}
+                              </div>
+                              <div className="text-xs text-[#64748B] truncate mt-0.5">
+                                Tap to start messaging directly
+                              </div>
+                            </div>
+                          </div>
+                          <span className="px-3.5 py-2 rounded-xl bg-[#0066FF] text-white text-xs font-extrabold flex items-center gap-1.5 shrink-0">
+                            <MessageSquare className="w-3.5 h-3.5" />
+                            <span>Message</span>
+                          </span>
+                        </button>
+                      )
+                    )}
+                  </div>
+                )}
+
+              {allChatContactsList.length === 0 && !chatCloudSearchedUser ? (
                 <div className="bg-white rounded-[24px] p-10 border border-blue-100 text-center">
                   <div className="w-16 h-16 mx-auto rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
                     <MessageSquare className="w-8 h-8" />
@@ -6924,12 +7415,12 @@ function LetsTalkAppContent() {
                     No chats yet
                   </h3>
                   <p className="mt-1 text-sm text-[#526074]">
-                    Messages from anyone or your saved contacts will appear right here.
+                    Type any @username above to message them directly, or messages from anyone will appear right here.
                   </p>
                 </div>
-              ) : filteredChatContactsList.length === 0 ? (
+              ) : filteredChatContactsList.length === 0 && !chatCloudSearchedUser && !isSearchingChatCloudUser ? (
                 <div className="bg-white rounded-[20px] py-8 px-4 border border-blue-100 text-center text-xs font-semibold text-[#526074]">
-                  No chats matching &ldquo;{chatSearchQuery}&rdquo;
+                  No chats or users matching &ldquo;{chatSearchQuery}&rdquo;
                 </div>
               ) : (
                 <div className="space-y-2.5">
@@ -6941,7 +7432,9 @@ function LetsTalkAppContent() {
                     const previewText = lastMsg
                       ? lastMsg.text || `Shared ${lastMsg.attachmentType || 'attachment'}`
                       : cloudPreview?.text || 'Tap to open chat';
-                    const previewTime = lastMsg?.time || cloudPreview?.time || '';
+                    const previewTime = formatTimeWithAmPm(
+                      lastMsg?.time || cloudPreview?.time || ''
+                    );
 
                     const hasUnread = !!unreadChatUsernames[cleanUname];
 
@@ -7058,12 +7551,14 @@ function LetsTalkAppContent() {
                             : 'bg-white border-[#E5E7EB]'
                         }`}
                       >
-                        <div className="flex items-center gap-3 min-w-0">
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
                           <button
                             type="button"
                             onClick={() => {
                               if (isVanishMode) purgeVanishMessages(true);
                               setIsVanishMode(false);
+                              setReplyingToMessage(null);
+                              setActiveActionMessage(null);
                               setActiveChatContact(null);
                             }}
                             aria-label="Back to chat contacts"
@@ -7076,61 +7571,71 @@ function LetsTalkAppContent() {
                             <ArrowLeft className="w-6 h-6" strokeWidth={2} />
                           </button>
 
-                          <div className="relative shrink-0">
-                            {activePhotoUrl ? (
-                              <img
-                                src={activePhotoUrl}
-                                alt={activeChatContact.name}
-                                referrerPolicy="no-referrer"
-                                className="w-10 h-10 rounded-full object-cover border border-blue-100"
-                              />
-                            ) : (
-                              <div
-                                className={`w-10 h-10 rounded-full ${activeChatContact.avatarColor} text-white font-bold text-base flex items-center justify-center overflow-hidden`}
-                              >
-                                {activeChatContact.initial}
-                              </div>
-                            )}
-                            {isUsernameOnline(activeCleanUname) && (
-                              <span
-                                title="Online"
-                                className={`absolute bottom-0 right-0 w-3 h-3 rounded-full bg-[#22C55E] border-2 ${
-                                  isVanishMode ? 'border-[#0F172A]' : 'border-white'
-                                }`}
-                              />
-                            )}
-                          </div>
-
-                          <div className="min-w-0">
-                            <div
-                              className={`text-[18px] font-bold truncate leading-tight ${
-                                isVanishMode ? 'text-white' : 'text-[#202124]'
-                              }`}
-                            >
-                              {activeChatContact.name}
-                            </div>
-                            <div className="flex items-center gap-1.5 mt-0.5">
-                              {isVanishMode ? (
-                                <>
-                                  <EyeOff className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                                  <span className="text-[12px] font-bold text-indigo-300 truncate">
-                                    Vanish Mode • Auto-deletes on exit
-                                  </span>
-                                </>
-                              ) : isUsernameOnline(activeCleanUname) ? (
-                                <>
-                                  <span className="w-2 h-2 rounded-full bg-[#22C55E] shrink-0" />
-                                  <span className="text-[13px] text-[#5F6368] truncate">
-                                    Online • {formatUsername(activeChatContact.username)}
-                                  </span>
-                                </>
+                          {/* Clickable Partner Profile Button (Telegram / Instagram / WhatsApp style) */}
+                          <button
+                            type="button"
+                            onClick={() => openContactDetail(activeChatContact, 'chat')}
+                            title="View profile & contact info"
+                            className={`flex items-center gap-3 min-w-0 flex-1 text-left py-1 px-1.5 -ml-1 rounded-2xl transition-colors cursor-pointer ${
+                              isVanishMode ? 'hover:bg-slate-800/70' : 'hover:bg-slate-100/80'
+                            }`}
+                          >
+                            <div className="relative shrink-0">
+                              {activePhotoUrl ? (
+                                <img
+                                  src={activePhotoUrl}
+                                  alt={activeChatContact.name}
+                                  referrerPolicy="no-referrer"
+                                  className="w-10 h-10 rounded-full object-cover border border-blue-100"
+                                />
                               ) : (
-                                <span className="text-[13px] font-mono text-[#0066FF] truncate">
-                                  {formatUsername(activeChatContact.username)}
-                                </span>
+                                <div
+                                  className={`w-10 h-10 rounded-full ${activeChatContact.avatarColor} text-white font-bold text-base flex items-center justify-center overflow-hidden`}
+                                >
+                                  {activeChatContact.initial}
+                                </div>
+                              )}
+                              {isUsernameOnline(activeCleanUname) && (
+                                <span
+                                  title="Online"
+                                  className={`absolute bottom-0 right-0 w-3 h-3 rounded-full bg-[#22C55E] border-2 ${
+                                    isVanishMode ? 'border-[#0F172A]' : 'border-white'
+                                  }`}
+                                />
                               )}
                             </div>
-                          </div>
+
+                            <div className="min-w-0 flex-1">
+                              <div
+                                className={`text-[17px] font-bold truncate leading-tight ${
+                                  isVanishMode ? 'text-white' : 'text-[#202124]'
+                                }`}
+                              >
+                                {activeChatContact.name}
+                              </div>
+                              <div className="flex items-center gap-1.5 mt-0.5">
+                                {isVanishMode ? (
+                                  <>
+                                    <EyeOff className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                                    <span className="text-[12px] font-bold text-indigo-300 truncate">
+                                      Vanish Mode • Tap for profile info
+                                    </span>
+                                  </>
+                                ) : isUsernameOnline(activeCleanUname) ? (
+                                  <>
+                                    <span className="w-2 h-2 rounded-full bg-[#22C55E] shrink-0" />
+                                    <span className="text-[12px] text-[#5F6368] truncate">
+                                      Online • {formatUsername(activeChatContact.username)}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="text-[12px] font-mono text-[#0066FF] truncate">
+                                    {formatUsername(activeChatContact.username)} • Tap for info
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </button>
                         </div>
 
                         <div className="flex items-center gap-1 shrink-0">
@@ -7220,12 +7725,12 @@ function LetsTalkAppContent() {
                               </div>
                             ) : (
                               <span className="px-3.5 py-1 rounded-full bg-[#7A8086] text-white text-[12px] font-semibold">
-                                Saved Chat
+                                Encrypted Chat • Swipe right on a message to reply, hold for options
                               </span>
                             )}
                           </div>
 
-                          {/* Dynamic Messages for Normal (Saved) OR Vanish (Temporary) Mode */}
+                          {/* Dynamic Messages for Normal OR Vanish (Temporary) Mode */}
                           {visibleMessages.length === 0 ? (
                             <div className="py-6 text-center space-y-1">
                               <p
@@ -7244,82 +7749,255 @@ function LetsTalkAppContent() {
                               >
                                 {isVanishMode
                                   ? 'Everything sent here disappears automatically when closed'
-                                  : 'Your messages are saved automatically'}
+                                  : 'Swipe right on any message to reply • Hold any message to react or delete'}
                               </p>
                             </div>
                           ) : (
-                            visibleMessages.map((msg) => (
-                              <div
-                                key={msg.id}
-                                className={`flex flex-col ${
-                                  msg.sender === 'me' ? 'items-end' : 'items-start'
-                                } space-y-1`}
-                              >
-                                <div className="flex items-center gap-1.5 max-w-[85%]">
+                            visibleMessages.map((msg) => {
+                              const isSwipingThis = swipingMsgId === msg.id && swipeOffsetPx > 0;
+                              const hasReactions = !!(msg.myReaction || msg.theirReaction);
+                              const displayTime = formatTimeWithAmPm(msg.time);
+
+                              return (
+                                <div
+                                  key={msg.id}
+                                  onContextMenu={(e) => {
+                                    e.preventDefault();
+                                    if (msgLongPressTimerRef.current) {
+                                      window.clearTimeout(msgLongPressTimerRef.current);
+                                      msgLongPressTimerRef.current = null;
+                                    }
+                                    setActiveActionMessage(msg);
+                                  }}
+                                  onTouchStart={(e) => {
+                                    const touch = e.touches[0];
+                                    if (!touch) return;
+                                    msgTouchRef.current = {
+                                      id: msg.id,
+                                      msg,
+                                      startX: touch.clientX,
+                                      startY: touch.clientY,
+                                      moved: false,
+                                      swiping: false,
+                                      lastDx: 0,
+                                    };
+                                    if (msgLongPressTimerRef.current) {
+                                      window.clearTimeout(msgLongPressTimerRef.current);
+                                    }
+                                    msgLongPressTimerRef.current = window.setTimeout(() => {
+                                      if (msgTouchRef.current && !msgTouchRef.current.moved) {
+                                        setSwipingMsgId(null);
+                                        setSwipeOffsetPx(0);
+                                        setActiveActionMessage(msg);
+                                        msgTouchRef.current = null;
+                                      }
+                                    }, 420);
+                                  }}
+                                  onTouchMove={(e) => {
+                                    const st = msgTouchRef.current;
+                                    if (!st || st.id !== msg.id) return;
+                                    const touch = e.touches[0];
+                                    if (!touch) return;
+                                    const dx = touch.clientX - st.startX;
+                                    const dy = touch.clientY - st.startY;
+                                    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+                                      st.moved = true;
+                                      if (msgLongPressTimerRef.current) {
+                                        window.clearTimeout(msgLongPressTimerRef.current);
+                                        msgLongPressTimerRef.current = null;
+                                      }
+                                    }
+                                    // Swipe right to reply (WhatsApp / Instagram gesture)
+                                    if (dx > 12 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+                                      st.swiping = true;
+                                      st.lastDx = Math.min(dx, 72);
+                                      setSwipingMsgId(msg.id);
+                                      setSwipeOffsetPx(st.lastDx);
+                                    } else if (st.swiping && dx <= 6) {
+                                      st.lastDx = 0;
+                                      setSwipeOffsetPx(0);
+                                    }
+                                  }}
+                                  onTouchEnd={() => {
+                                    if (msgLongPressTimerRef.current) {
+                                      window.clearTimeout(msgLongPressTimerRef.current);
+                                      msgLongPressTimerRef.current = null;
+                                    }
+                                    const st = msgTouchRef.current;
+                                    if (st && st.id === msg.id && st.swiping && st.lastDx >= 42) {
+                                      setReplyingToMessage(msg);
+                                      window.setTimeout(() => {
+                                        chatTextareaRef.current?.focus();
+                                      }, 60);
+                                    }
+                                    msgTouchRef.current = null;
+                                    setSwipingMsgId(null);
+                                    setSwipeOffsetPx(0);
+                                  }}
+                                  onTouchCancel={() => {
+                                    if (msgLongPressTimerRef.current) {
+                                      window.clearTimeout(msgLongPressTimerRef.current);
+                                      msgLongPressTimerRef.current = null;
+                                    }
+                                    msgTouchRef.current = null;
+                                    setSwipingMsgId(null);
+                                    setSwipeOffsetPx(0);
+                                  }}
+                                  onMouseDown={() => {
+                                    if (msgLongPressTimerRef.current) {
+                                      window.clearTimeout(msgLongPressTimerRef.current);
+                                    }
+                                    msgLongPressTimerRef.current = window.setTimeout(() => {
+                                      setActiveActionMessage(msg);
+                                    }, 480);
+                                  }}
+                                  onMouseUp={() => {
+                                    if (msgLongPressTimerRef.current) {
+                                      window.clearTimeout(msgLongPressTimerRef.current);
+                                      msgLongPressTimerRef.current = null;
+                                    }
+                                  }}
+                                  onMouseLeave={() => {
+                                    if (msgLongPressTimerRef.current) {
+                                      window.clearTimeout(msgLongPressTimerRef.current);
+                                      msgLongPressTimerRef.current = null;
+                                    }
+                                  }}
+                                  className={`relative flex flex-col ${
+                                    msg.sender === 'me' ? 'items-end' : 'items-start'
+                                  } space-y-1 select-none`}
+                                >
+                                  {/* Swipe-Right Reply Indicator Icon */}
+                                  {isSwipingThis && (
+                                    <div
+                                      className="absolute left-1 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center shadow-xs pointer-events-none"
+                                      style={{
+                                        opacity: Math.min(swipeOffsetPx / 42, 1),
+                                        transform: `translateY(-50%) scale(${Math.min(
+                                          0.75 + swipeOffsetPx / 120,
+                                          1.08
+                                        )})`,
+                                      }}
+                                    >
+                                      <Reply className="w-4 h-4" />
+                                    </div>
+                                  )}
+
                                   <div
-                                    className={`px-4 py-2.5 rounded-[22px] text-[16px] leading-snug break-words ${
-                                      isVanishMode
-                                        ? msg.sender === 'me'
-                                          ? 'bg-indigo-600 text-white'
-                                          : 'bg-slate-800 text-slate-100 border border-slate-700'
-                                        : msg.sender === 'me'
-                                        ? 'bg-[#E8F0FE] text-[#174EA6]'
-                                        : 'bg-[#F1F3F4] text-[#202124]'
+                                    className="flex items-center gap-1.5 max-w-[85%] relative"
+                                    style={{
+                                      transform: isSwipingThis
+                                        ? `translateX(${swipeOffsetPx}px)`
+                                        : 'translateX(0px)',
+                                      transition: isSwipingThis
+                                        ? 'none'
+                                        : 'transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1)',
+                                    }}
+                                  >
+                                    <div
+                                      className={`relative px-4 py-2.5 rounded-[22px] text-[16px] leading-snug break-words cursor-pointer ${
+                                        isVanishMode
+                                          ? msg.sender === 'me'
+                                            ? 'bg-indigo-600 text-white'
+                                            : 'bg-slate-800 text-slate-100 border border-slate-700'
+                                          : msg.sender === 'me'
+                                          ? 'bg-[#E8F0FE] text-[#174EA6]'
+                                          : 'bg-[#F1F3F4] text-[#202124]'
+                                      }`}
+                                    >
+                                      {/* Quoted Reply Header inside Message Bubble */}
+                                      {msg.replyTo && (
+                                        <div
+                                          className={`mb-2 px-3 py-1.5 rounded-xl border-l-[3.5px] text-xs ${
+                                            isVanishMode
+                                              ? 'bg-black/25 border-indigo-300 text-slate-200'
+                                              : msg.sender === 'me'
+                                              ? 'bg-white/75 border-[#0066FF] text-[#1E3A8A]'
+                                              : 'bg-white/85 border-[#0066FF] text-[#334155]'
+                                          }`}
+                                        >
+                                          <div className="font-extrabold text-[11px] text-[#0066FF] truncate">
+                                            {msg.replyTo.senderName}
+                                          </div>
+                                          <div className="truncate opacity-85 mt-0.5">
+                                            {msg.replyTo.text}
+                                          </div>
+                                        </div>
+                                      )}
+
+                                      {msg.attachmentUrl && msg.attachmentType === 'image' && (
+                                        <img
+                                          src={msg.attachmentUrl}
+                                          alt={msg.attachmentName || 'Shared photo'}
+                                          className="rounded-2xl max-h-60 w-auto object-cover mb-1.5"
+                                        />
+                                      )}
+                                      {msg.attachmentUrl && msg.attachmentType === 'video' && (
+                                        <video
+                                          src={msg.attachmentUrl}
+                                          controls
+                                          className="rounded-2xl max-h-60 w-auto mb-1.5"
+                                        />
+                                      )}
+                                      {msg.attachmentUrl && msg.attachmentType === 'file' && (
+                                        <a
+                                          href={msg.attachmentUrl}
+                                          download={msg.attachmentName}
+                                          className="flex items-center gap-2 font-semibold underline"
+                                        >
+                                          <Paperclip className="w-4 h-4 shrink-0" />
+                                          <span className="truncate max-w-[200px]">
+                                            {msg.attachmentName}
+                                          </span>
+                                        </a>
+                                      )}
+                                      {msg.text && <div>{msg.text}</div>}
+
+                                      {/* Floating Emoji Reaction Pill Badge */}
+                                      {hasReactions && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setActiveActionMessage(msg);
+                                          }}
+                                          className={`mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs shadow-xs border ${
+                                            isVanishMode
+                                              ? 'bg-slate-900 border-slate-700 text-white'
+                                              : 'bg-white border-blue-100 text-[#111827]'
+                                          }`}
+                                        >
+                                          {msg.myReaction && <span>{msg.myReaction}</span>}
+                                          {msg.theirReaction && <span>{msg.theirReaction}</span>}
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  <div
+                                    className={`flex items-center gap-1 text-[11px] px-1 ${
+                                      isVanishMode ? 'text-slate-400' : 'text-[#5F6368]'
                                     }`}
                                   >
-                                    {msg.attachmentUrl && msg.attachmentType === 'image' && (
-                                      <img
-                                        src={msg.attachmentUrl}
-                                        alt={msg.attachmentName || 'Shared photo'}
-                                        className="rounded-2xl max-h-60 w-auto object-cover mb-1.5"
+                                    {msg.sender === 'me' && (
+                                      <CheckCheck
+                                        className={`w-3.5 h-3.5 ${
+                                          isVanishMode ? 'text-indigo-400' : 'text-[#0066FF]'
+                                        }`}
+                                        strokeWidth={2}
                                       />
                                     )}
-                                    {msg.attachmentUrl && msg.attachmentType === 'video' && (
-                                      <video
-                                        src={msg.attachmentUrl}
-                                        controls
-                                        className="rounded-2xl max-h-60 w-auto mb-1.5"
-                                      />
-                                    )}
-                                    {msg.attachmentUrl && msg.attachmentType === 'file' && (
-                                      <a
-                                        href={msg.attachmentUrl}
-                                        download={msg.attachmentName}
-                                        className="flex items-center gap-2 font-semibold underline"
-                                      >
-                                        <Paperclip className="w-4 h-4 shrink-0" />
-                                        <span className="truncate max-w-[200px]">
-                                          {msg.attachmentName}
-                                        </span>
-                                      </a>
-                                    )}
-                                    {msg.text && <div>{msg.text}</div>}
+                                    <span>
+                                      {isVanishMode
+                                        ? `Temporary • ${displayTime}`
+                                        : msg.sender === 'me'
+                                        ? `Sent • ${displayTime}`
+                                        : displayTime}
+                                    </span>
                                   </div>
                                 </div>
-
-                                <div
-                                  className={`flex items-center gap-1 text-[11px] px-1 ${
-                                    isVanishMode ? 'text-slate-400' : 'text-[#5F6368]'
-                                  }`}
-                                >
-                                  {msg.sender === 'me' && (
-                                    <CheckCheck
-                                      className={`w-3.5 h-3.5 ${
-                                        isVanishMode ? 'text-indigo-400' : 'text-[#5F6368]'
-                                      }`}
-                                      strokeWidth={2}
-                                    />
-                                  )}
-                                  <span>
-                                    {isVanishMode
-                                      ? `Temporary • ${msg.time}`
-                                      : msg.sender === 'me'
-                                      ? `Saved • ${msg.time}`
-                                      : msg.time}
-                                  </span>
-                                </div>
-                              </div>
-                            ))
+                              );
+                            })
                           )}
 
                           {/* Bottom Swipe-Up Pull Indicator for Vanish Mode */}
@@ -7368,7 +8046,7 @@ function LetsTalkAppContent() {
                         </div>
                       </div>
 
-                      {/* Compact Single-Row Bottom Composer Area (No <form>/<input> to suppress Android Chrome autofill bar) */}
+                      {/* Compact Single-Row Bottom Composer Area (with WhatsApp/Instagram Reply Preview Bar) */}
                       <div
                         className={`border-t px-2.5 py-2 shrink-0 max-w-2xl w-full mx-auto transition-colors duration-300 ${
                           isVanishMode
@@ -7383,6 +8061,45 @@ function LetsTalkAppContent() {
                           onChange={handleFileShareChange}
                           className="hidden"
                         />
+
+                        {/* Active Reply Banner above Chat Input Box */}
+                        {replyingToMessage && (
+                          <div
+                            className={`mb-2 px-3.5 py-2 rounded-2xl border-l-4 border-[#0066FF] flex items-center justify-between gap-2 ${
+                              isVanishMode
+                                ? 'bg-slate-800/90 text-slate-100'
+                                : 'bg-[#F0F6FF] text-[#111827]'
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 text-xs font-extrabold text-[#0066FF]">
+                                <Reply className="w-3.5 h-3.5 shrink-0" />
+                                <span className="truncate">
+                                  Replying to{' '}
+                                  {replyingToMessage.sender === 'me'
+                                    ? 'Yourself'
+                                    : activeChatContact.name}
+                                </span>
+                              </div>
+                              <p
+                                className={`text-xs truncate mt-0.5 ${
+                                  isVanishMode ? 'text-slate-300' : 'text-[#475569]'
+                                }`}
+                              >
+                                {replyingToMessage.text ||
+                                  `Shared ${replyingToMessage.attachmentType || 'attachment'}`}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setReplyingToMessage(null)}
+                              aria-label="Cancel reply"
+                              className="w-7 h-7 rounded-full hover:bg-black/10 flex items-center justify-center shrink-0 cursor-pointer"
+                            >
+                              <X className="w-4 h-4" />
+                            </button>
+                          </div>
+                        )}
 
                         <div className="flex items-end gap-2">
                           {/* Left: Attach File / Image / Video */}
@@ -7423,7 +8140,13 @@ function LetsTalkAppContent() {
                                   e.currentTarget.style.height = 'auto';
                                 }
                               }}
-                              placeholder={isVanishMode ? 'Temporary message...' : 'Send message'}
+                              placeholder={
+                                replyingToMessage
+                                  ? 'Write a reply...'
+                                  : isVanishMode
+                                  ? 'Temporary message...'
+                                  : 'Send message'
+                              }
                               autoComplete="off"
                               autoCorrect="on"
                               spellCheck={true}
@@ -7464,6 +8187,118 @@ function LetsTalkAppContent() {
                           </button>
                         </div>
                       </div>
+
+                      {/* Instagram / WhatsApp Style Long-Press Message Action & Reaction Menu */}
+                      <AnimatePresence>
+                        {activeActionMessage && (
+                          <motion.div
+                            key="msg-action-sheet"
+                            initial={{ opacity: 0 }}
+                            animate={{ opacity: 1 }}
+                            exit={{ opacity: 0 }}
+                            onClick={() => setActiveActionMessage(null)}
+                            className="fixed inset-0 z-[70] bg-slate-900/55 backdrop-blur-xs flex flex-col items-center justify-center p-4"
+                          >
+                            <motion.div
+                              initial={{ scale: 0.92, y: 12 }}
+                              animate={{ scale: 1, y: 0 }}
+                              exit={{ scale: 0.92, y: 12 }}
+                              transition={{ duration: 0.16 }}
+                              onClick={(e) => e.stopPropagation()}
+                              className="w-full max-w-xs space-y-3"
+                            >
+                              {/* 1. Emoji Reaction Bar */}
+                              <div className="bg-white rounded-full px-3 py-2 shadow-xl border border-blue-100 flex items-center justify-around gap-1">
+                                {['❤️', '😂', '😮', '😢', '😡', '👍'].map((emoji) => {
+                                  const isSelected = activeActionMessage.myReaction === emoji;
+                                  return (
+                                    <button
+                                      key={emoji}
+                                      type="button"
+                                      onClick={() =>
+                                        void handleReactToChatMessage(activeActionMessage, emoji)
+                                      }
+                                      className={`w-10 h-10 rounded-full text-xl flex items-center justify-center transition-transform active:scale-125 cursor-pointer ${
+                                        isSelected
+                                          ? 'bg-[#EBF3FF] ring-2 ring-[#0066FF] scale-110'
+                                          : 'hover:bg-slate-100'
+                                      }`}
+                                    >
+                                      {emoji}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+
+                              {/* 2. Selected Message Preview */}
+                              <div className="bg-white/95 rounded-2xl px-4 py-3 shadow-md border border-blue-100">
+                                <div className="text-[11px] font-extrabold text-[#0066FF]">
+                                  {activeActionMessage.sender === 'me'
+                                    ? 'You'
+                                    : activeChatContact.name}{' '}
+                                  • {formatTimeWithAmPm(activeActionMessage.time)}
+                                </div>
+                                <div className="text-sm font-medium text-[#111827] line-clamp-3 mt-0.5 break-words">
+                                  {activeActionMessage.text ||
+                                    `Shared ${activeActionMessage.attachmentType || 'attachment'}`}
+                                </div>
+                              </div>
+
+                              {/* 3. Action Buttons List */}
+                              <div className="bg-white rounded-2xl shadow-xl border border-blue-100 divide-y divide-slate-100 overflow-hidden text-sm font-bold text-[#111827]">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReplyingToMessage(activeActionMessage);
+                                    setActiveActionMessage(null);
+                                    window.setTimeout(() => {
+                                      chatTextareaRef.current?.focus();
+                                    }, 60);
+                                  }}
+                                  className="w-full px-4 py-3.5 text-left hover:bg-blue-50 flex items-center justify-between cursor-pointer"
+                                >
+                                  <span>Reply</span>
+                                  <Reply className="w-4 h-4 text-[#0066FF]" />
+                                </button>
+
+                                {activeActionMessage.text && (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await copyTextToClipboard(activeActionMessage.text);
+                                      setActiveActionMessage(null);
+                                    }}
+                                    className="w-full px-4 py-3.5 text-left hover:bg-blue-50 flex items-center justify-between cursor-pointer"
+                                  >
+                                    <span>Copy Message</span>
+                                    <Copy className="w-4 h-4 text-[#0066FF]" />
+                                  </button>
+                                )}
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteChatMessageForMe(activeActionMessage)}
+                                  className="w-full px-4 py-3.5 text-left hover:bg-slate-50 text-[#475569] flex items-center justify-between cursor-pointer"
+                                >
+                                  <span>Remove (Delete for Me)</span>
+                                  <Trash2 className="w-4 h-4 text-[#64748B]" />
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleDeleteChatMessageBothSides(activeActionMessage)
+                                  }
+                                  className="w-full px-4 py-3.5 text-left hover:bg-rose-50 text-rose-600 flex items-center justify-between cursor-pointer"
+                                >
+                                  <span>Delete Both Sides (Unsend)</span>
+                                  <Trash2 className="w-4 h-4 text-rose-600" />
+                                </button>
+                              </div>
+                            </motion.div>
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
                     </motion.div>
                   );
                 })()}
@@ -7621,14 +8456,26 @@ function LetsTalkAppContent() {
 
                         <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap shrink-0">
                           {!isAlreadySaved ? (
-                            <button
-                              type="button"
-                              onClick={() => handleAddContactFromSearch(dirUser)}
-                              className="flex-1 sm:flex-initial min-h-[42px] px-4 py-2 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                            >
-                              <UserPlus className="w-4 h-4" />
-                              <span>Add Contact</span>
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleAddContactFromSearch(dirUser)}
+                                className="flex-1 sm:flex-initial min-h-[40px] px-3.5 py-2 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white text-xs font-extrabold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                              >
+                                <UserPlus className="w-4 h-4" />
+                                <span>Add Contact</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => openChatWithContact(savedContactObj)}
+                                title="Message without saving"
+                                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#F5F9FF] hover:bg-[#EBF3FF] border border-blue-200 text-[#0066FF] text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <MessageSquare className="w-4 h-4" />
+                                <span>Message</span>
+                              </button>
+                            </>
                           ) : (
                             <>
                               <span className="min-h-[40px] px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-extrabold flex items-center gap-1">
@@ -7673,27 +8520,6 @@ function LetsTalkAppContent() {
                   })
                 )}
               </div>
-
-              {recentlyAddedUsername && (
-                <div className="rounded-2xl bg-emerald-50 border border-emerald-200 p-4 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 text-xs font-bold text-emerald-800">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                    <span>
-                      @{recentlyAddedUsername} added to your contacts! You can now call, message, or video call them.
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveScreen('main');
-                      setActiveTab('home');
-                    }}
-                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shrink-0 cursor-pointer"
-                  >
-                    Go to Home
-                  </button>
-                </div>
-              )}
             </motion.div>
           )}
 
@@ -8913,9 +9739,14 @@ function LetsTalkAppContent() {
               (c) => sanitizeUsername(c.username) === sanitizeUsername(detailContactUsername || '')
             ) || selectedContact;
           const detailCleanUname = sanitizeUsername(detailContact.username);
+          const isDetailInContacts = contacts.some(
+            (c) => sanitizeUsername(c.username) === detailCleanUname
+          );
           const isDetailPinned = pinnedUsernames.includes(detailCleanUname);
           const isDetailBlocked = blockedUsernames.includes(detailCleanUname);
           const detailPhotoUrl = contactPhotos[detailCleanUname];
+          const detailBio = contactBios[detailCleanUname] || '';
+          const detailChatCount = (chatThreads[detailCleanUname] || []).length;
           const contactCallLogs = callHistory.filter(
             (item) => sanitizeUsername(item.username) === detailCleanUname
           );
@@ -8928,7 +9759,7 @@ function LetsTalkAppContent() {
               animate={{ x: 0 }}
               exit={{ x: '100%' }}
               transition={{ type: 'tween', duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
-              className="fixed inset-0 z-50 bg-[#F8FBFF] overflow-y-auto overscroll-contain shadow-2xl"
+              className="fixed inset-0 z-[60] bg-[#F8FBFF] overflow-y-auto overscroll-contain shadow-2xl"
             >
               <div className="max-w-xl mx-auto px-4 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))] pb-12 space-y-6">
                 {/* Top Navigation Bar: Back (left), Star Pin + 3-Dot Menu (right) */}
@@ -8975,7 +9806,7 @@ function LetsTalkAppContent() {
                   </div>
 
                   {showDetailMenu && (
-                    <div className="absolute right-0 top-13 z-30 w-52 bg-white rounded-2xl shadow-xl border border-blue-100 py-1.5 text-sm">
+                    <div className="absolute right-0 top-13 z-30 w-56 bg-white rounded-2xl shadow-xl border border-blue-100 py-1.5 text-sm">
                       <button
                         type="button"
                         onClick={() => {
@@ -8996,6 +9827,16 @@ function LetsTalkAppContent() {
                         <Copy className="w-4 h-4 text-[#0066FF]" />
                         <span>Copy @username</span>
                       </button>
+                      {detailChatCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handleClearChatThread(detailContact.username)}
+                          className="w-full px-4 py-2.5 text-left font-semibold text-[#475569] hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4 text-[#64748B]" />
+                          <span>Clear Chat Messages</span>
+                        </button>
+                      )}
                       {contactCallLogs.length > 0 && (
                         <button
                           type="button"
@@ -9018,22 +9859,26 @@ function LetsTalkAppContent() {
                         <Ban className="w-4 h-4" />
                         <span>{isDetailBlocked ? 'Unblock Contact' : 'Block Contact'}</span>
                       </button>
-                      <div className="my-1 border-t border-slate-100" />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleDeleteContact(detailContact.id, detailContact.username)
-                        }
-                        className="w-full px-4 py-2.5 text-left font-semibold text-rose-600 hover:bg-rose-50 flex items-center gap-2.5 cursor-pointer"
-                      >
-                        <X className="w-4 h-4" />
-                        <span>Remove Contact</span>
-                      </button>
+                      {isDetailInContacts && (
+                        <>
+                          <div className="my-1 border-t border-slate-100" />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleDeleteContact(detailContact.id, detailContact.username)
+                            }
+                            className="w-full px-4 py-2.5 text-left font-semibold text-rose-600 hover:bg-rose-50 flex items-center gap-2.5 cursor-pointer"
+                          >
+                            <X className="w-4 h-4" />
+                            <span>Remove Contact</span>
+                          </button>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
 
-                {/* Centered Profile Photo, Custom Renameable Name, and @username */}
+                {/* Centered Profile Photo, Custom Renameable Name, @username, and Bio */}
                 <div className="flex flex-col items-center text-center pt-2">
                   <div className="relative inline-flex">
                     {detailPhotoUrl ? (
@@ -9153,6 +9998,30 @@ function LetsTalkAppContent() {
                     </button>
                   </div>
 
+                  {/* User Bio Section (Instagram / Telegram / WhatsApp Profile Info style) */}
+                  {detailBio && (
+                    <p className="mt-3 max-w-md px-4 text-sm text-[#334155] font-medium leading-relaxed whitespace-pre-line break-words">
+                      {detailBio}
+                    </p>
+                  )}
+
+                  {!isDetailInContacts && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleAddContactFromSearch({
+                          username: detailCleanUname,
+                          name: detailContact.name,
+                          avatarColor: detailContact.avatarColor,
+                        })
+                      }
+                      className="mt-3 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white text-xs font-extrabold cursor-pointer transition-colors"
+                    >
+                      <UserPlus className="w-4 h-4" />
+                      <span>Add to Contacts</span>
+                    </button>
+                  )}
+
                   {isDetailBlocked && (
                     <div className="mt-3 inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
                       <Ban className="w-3.5 h-3.5 shrink-0" />
@@ -9179,7 +10048,9 @@ function LetsTalkAppContent() {
                         ? 'Blocked Contact'
                         : isDetailPinned
                         ? 'Pinned • LetsTalk Contact'
-                        : 'LetsTalk Contact'}
+                        : isDetailInContacts
+                        ? 'Saved in Contacts'
+                        : 'LetsTalk User'}
                     </div>
                   </div>
 

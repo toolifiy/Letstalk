@@ -34,7 +34,7 @@ service cloud.firestore {
     // Validation Blueprint: UsernameClaim (/usernames/{username})
     function isValidUsernameClaim(data, usernameParam) {
       return data.keys().hasAll(['uid', 'username', 'displayName', 'createdAt'])
-        && data.keys().hasOnly(['uid', 'username', 'displayName', 'createdAt', 'photoUrl', 'isOnline', 'lastSeenAt', 'networkQuality'])
+        && data.keys().hasOnly(['uid', 'username', 'displayName', 'createdAt', 'photoUrl', 'isOnline', 'lastSeenAt', 'networkQuality', 'bio'])
         && data.uid is string
         && data.uid.size() >= 1
         && data.uid.size() <= 128
@@ -52,6 +52,7 @@ service cloud.firestore {
         && (!('isOnline' in data) || data.isOnline is bool)
         && (!('lastSeenAt' in data) || data.lastSeenAt is timestamp)
         && (!('networkQuality' in data) || (data.networkQuality is string && (data.networkQuality == 'excellent' || data.networkQuality == 'medium' || data.networkQuality == 'weak')))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 160))
         && data.createdAt is timestamp;
     }
 
@@ -433,9 +434,9 @@ service cloud.firestore {
         && existing().uid == request.auth.uid
         && incoming().uid == existing().uid
         && incoming().username == existing().username
-        && incoming().createdAt == existing().createdAt
+        && (incoming().createdAt == existing().createdAt || incoming().createdAt == request.time)
         && (!('lastSeenAt' in incoming()) || incoming().lastSeenAt == request.time)
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'isOnline', 'lastSeenAt', 'networkQuality']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'isOnline', 'lastSeenAt', 'networkQuality', 'bio', 'createdAt']);
 
       allow delete: if isVerifiedUser()
         && isValidUsernameId(username)
@@ -463,9 +464,9 @@ service cloud.firestore {
         && isValidUserProfile(incoming(), userId)
         && existing().uid == request.auth.uid
         && incoming().uid == existing().uid
-        && incoming().createdAt == existing().createdAt
+        && (incoming().createdAt == existing().createdAt || incoming().createdAt == request.time)
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'displayName', 'updatedAt'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'displayName', 'createdAt', 'updatedAt'])
         && existsAfter(/databases/$(database)/documents/usernames/$(incoming().username))
         && getAfter(/databases/$(database)/documents/usernames/$(incoming().username)).data.uid == request.auth.uid;
 

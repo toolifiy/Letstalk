@@ -93,6 +93,7 @@ type ActiveScreen =
   | 'video-call'
   | 'settings'
   | 'notifications'
+  | 'blocked-contacts'
   | 'privacy-policy';
 type NetworkQuality = 'excellent' | 'medium' | 'weak';
 
@@ -1242,9 +1243,19 @@ function LetsTalkAppContent() {
   const [cloudTakenMap, setCloudTakenMap] = useState<Record<string, boolean>>({});
   const [isSavingToCloud, setIsSavingToCloud] = useState(false);
 
-  // Claim / Check @username modal state & Logout confirmation modal state
+  // Claim / Edit Profile (Name, @username, Bio) modal state & Logout confirmation modal state
   const [showUsernameModal, setShowUsernameModal] = useState(false);
   const [usernameDraft, setUsernameDraft] = useState('');
+  const [nameDraft, setNameDraft] = useState('');
+  const [myBio, setMyBio] = useState<string>(() => {
+    try {
+      return localStorage.getItem('letstalk_my_bio_v1') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [bioDraft, setBioDraft] = useState('');
+  const [contactBios, setContactBios] = useState<Record<string, string>>({});
   const [usernameSavedSuccess, setUsernameSavedSuccess] = useState(false);
   const [showLogoutConfirmModal, setShowLogoutConfirmModal] = useState(false);
   const [showClearHistoryConfirmModal, setShowClearHistoryConfirmModal] = useState(false);
@@ -1465,7 +1476,6 @@ function LetsTalkAppContent() {
   // 1. Listen to Firebase Auth state & load user's cloud @username profile + contacts
   useEffect(() => {
     const unsubscribeAuth = onAuthStateChanged(auth, async (user) => {
-      setFirebaseUser(user);
       if (user) {
         setIsGoogleConnected(true);
         setAuthError(null);
@@ -1473,9 +1483,27 @@ function LetsTalkAppContent() {
         if (user.displayName) setMyName(user.displayName);
         setUserPhotoUrl(user.photoURL || null);
 
+        // Ensure Firebase Auth ID token is ready before Firestore queries run (prevents transient permission-denied on account switch)
+        try {
+          await user.getIdToken();
+        } catch {
+          // Ignore token pre-warm error
+        }
+
+        setFirebaseUser(user);
+
         const userDocPath = `users/${user.uid}`;
         try {
-          const userSnap = await getDoc(doc(db, 'users', user.uid));
+          let userSnap;
+          try {
+            userSnap = await getDoc(doc(db, 'users', user.uid));
+          } catch {
+            // Retry once after forcing token propagation if account just switched
+            await user.getIdToken(true).catch(() => {});
+            await new Promise((r) => setTimeout(r, 350));
+            userSnap = await getDoc(doc(db, 'users', user.uid));
+          }
+
           if (userSnap.exists()) {
             const data = userSnap.data();
             const displayName = (
@@ -1499,24 +1527,49 @@ function LetsTalkAppContent() {
                 photoUrl: user.photoURL || null,
               });
               // Ensure /usernames/{clean} also exists in Firestore for incoming call lookup, photo sync & online presence
-              const unameSnap = await getDoc(doc(db, 'usernames', clean));
-              const safePhotoUrl = (user.photoURL || '').slice(0, 500);
-              if (!unameSnap.exists()) {
-                await setDoc(doc(db, 'usernames', clean), {
-                  uid: user.uid,
-                  username: clean,
-                  displayName,
-                  photoUrl: safePhotoUrl,
-                  isOnline: true,
-                  lastSeenAt: serverTimestamp(),
-                  createdAt: serverTimestamp(),
-                });
-              } else if (unameSnap.data()?.uid === user.uid) {
-                updateDoc(doc(db, 'usernames', clean), {
-                  ...(safePhotoUrl ? { photoUrl: safePhotoUrl } : {}),
-                  isOnline: true,
-                  lastSeenAt: serverTimestamp(),
-                }).catch(() => {});
+              try {
+                const unameSnap = await getDoc(doc(db, 'usernames', clean));
+                const safePhotoUrl = (user.photoURL || '').slice(0, 500);
+                if (!unameSnap.exists()) {
+                  const syncBatch = writeBatch(db);
+                  syncBatch.set(doc(db, 'usernames', clean), {
+                    uid: user.uid,
+                    username: clean,
+                    displayName,
+                    photoUrl: safePhotoUrl,
+                    isOnline: true,
+                    lastSeenAt: serverTimestamp(),
+                    createdAt: serverTimestamp(),
+                  });
+                  if (data.username !== clean) {
+                    syncBatch.update(doc(db, 'users', user.uid), {
+                      username: clean,
+                      displayName,
+                      updatedAt: serverTimestamp(),
+                    });
+                  }
+                  await syncBatch.commit();
+                } else if (unameSnap.data()?.uid === user.uid) {
+                  const cloudBio =
+                    typeof unameSnap.data()?.bio === 'string'
+                      ? String(unameSnap.data()?.bio).slice(0, 150)
+                      : '';
+                  if (cloudBio) {
+                    setMyBio(cloudBio);
+                    try {
+                      localStorage.setItem('letstalk_my_bio_v1', cloudBio);
+                    } catch {
+                      // Ignore storage errors
+                    }
+                  }
+                  updateDoc(doc(db, 'usernames', clean), {
+                    ...(safePhotoUrl ? { photoUrl: safePhotoUrl } : {}),
+                    isOnline: true,
+                    lastSeenAt: serverTimestamp(),
+                  }).catch(() => {});
+                }
+              } catch {
+                // Ignore secondary username sync errors
               }
             }
           } else {
@@ -1529,11 +1582,34 @@ function LetsTalkAppContent() {
                 : storedInitial.length >= 3
                 ? storedInitial
                 : fallbackBase;
-            const claimSnap = await getDoc(doc(db, 'usernames', baseCandidate));
-            const chosenUsername =
-              !claimSnap.exists() || claimSnap.data()?.uid === user.uid
-                ? baseCandidate
-                : sanitizeUsername(`${baseCandidate.slice(0, 15)}_${user.uid.slice(0, 4)}`);
+
+            const candidatePool = Array.from(
+              new Set(
+                [
+                  baseCandidate,
+                  sanitizeUsername(`${baseCandidate.slice(0, 15)}_${user.uid.slice(0, 4).toLowerCase()}`),
+                  sanitizeUsername(`user_${user.uid.slice(0, 8).toLowerCase()}`),
+                  sanitizeUsername(`user_${user.uid.slice(0, 12).toLowerCase()}`),
+                ].filter((c) => c.length >= 3)
+              )
+            );
+
+            let chosenUsername = candidatePool[0] || fallbackBase;
+            let chosenSnapExistsForSelf = false;
+
+            for (const candidate of candidatePool) {
+              const snap = await getDoc(doc(db, 'usernames', candidate));
+              if (!snap.exists()) {
+                chosenUsername = candidate;
+                chosenSnapExistsForSelf = false;
+                break;
+              }
+              if (snap.data()?.uid === user.uid) {
+                chosenUsername = candidate;
+                chosenSnapExistsForSelf = true;
+                break;
+              }
+            }
 
             const batch = writeBatch(db);
             const displayName = (
@@ -1541,15 +1617,26 @@ function LetsTalkAppContent() {
               (user.email ? user.email.split('@')[0] : 'LetsTalk User')
             ).slice(0, 60);
             const safePhotoUrl = (user.photoURL || '').slice(0, 500);
-            batch.set(doc(db, 'usernames', chosenUsername), {
-              uid: user.uid,
-              username: chosenUsername,
-              displayName,
-              photoUrl: safePhotoUrl,
-              isOnline: true,
-              lastSeenAt: serverTimestamp(),
-              createdAt: serverTimestamp(),
-            });
+
+            if (chosenSnapExistsForSelf) {
+              batch.update(doc(db, 'usernames', chosenUsername), {
+                displayName,
+                ...(safePhotoUrl ? { photoUrl: safePhotoUrl } : {}),
+                isOnline: true,
+                lastSeenAt: serverTimestamp(),
+              });
+            } else {
+              batch.set(doc(db, 'usernames', chosenUsername), {
+                uid: user.uid,
+                username: chosenUsername,
+                displayName,
+                photoUrl: safePhotoUrl,
+                isOnline: true,
+                lastSeenAt: serverTimestamp(),
+                createdAt: serverTimestamp(),
+              });
+            }
+
             batch.set(doc(db, 'users', user.uid), {
               uid: user.uid,
               username: chosenUsername,
@@ -1576,6 +1663,7 @@ function LetsTalkAppContent() {
           handleFirestoreError(err, OperationType.GET, userDocPath);
         }
       } else {
+        setFirebaseUser(null);
         clearCachedAuthProfile();
         setIsGoogleConnected(false);
         setUserEmail('');
@@ -1671,6 +1759,10 @@ function LetsTalkAppContent() {
             setContactDirectoryNames((prev) =>
               prev[uname] === dirName ? prev : { ...prev, [uname]: dirName }
             );
+          }
+          if (typeof data?.bio === 'string') {
+            const bioStr = data.bio.trim().slice(0, 150);
+            setContactBios((prev) => (prev[uname] === bioStr ? prev : { ...prev, [uname]: bioStr }));
           }
           const isOnline = data?.isOnline === true;
           const lastSeenMs =
@@ -1934,56 +2026,8 @@ function LetsTalkAppContent() {
     }).catch(() => {});
   }, [networkQuality, firebaseUser, myUsername]);
 
-  const playTapSound = (freq1 = 770, freq2 = 1336) => {
-    // Never fire Web Audio tones during a live connected call or while incoming ringtone is active
-    if (
-      activeScreenRef.current === 'incoming' ||
-      ((activeScreenRef.current === 'audio-call' || activeScreenRef.current === 'video-call') &&
-        callStatusRef.current === 'connected')
-    ) {
-      return;
-    }
-    try {
-      const AudioContextClass =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioContextClass) return;
-
-      if (!audioCtxRef.current) {
-        audioCtxRef.current = new AudioContextClass();
-      }
-      const ctx = audioCtxRef.current;
-      if (ctx.state === 'suspended') {
-        ctx.resume();
-      }
-
-      const now = ctx.currentTime;
-      const duration = 0.08;
-
-      const osc1 = ctx.createOscillator();
-      const osc2 = ctx.createOscillator();
-      const gainNode = ctx.createGain();
-
-      osc1.type = 'sine';
-      osc2.type = 'sine';
-      osc1.frequency.setValueAtTime(freq1, now);
-      osc2.frequency.setValueAtTime(freq2, now);
-
-      gainNode.gain.setValueAtTime(0.001, now);
-      gainNode.gain.exponentialRampToValueAtTime(0.11, now + 0.008);
-      gainNode.gain.exponentialRampToValueAtTime(0.0001, now + duration);
-
-      osc1.connect(gainNode);
-      osc2.connect(gainNode);
-      gainNode.connect(ctx.destination);
-
-      osc1.start(now);
-      osc2.start(now);
-      osc1.stop(now + duration);
-      osc2.stop(now + duration);
-    } catch {
-      // Ignore audio errors if blocked
-    }
+  const playTapSound = (_freq1 = 770, _freq2 = 1336) => {
+    // UI tap/click sound disabled per user preference
   };
 
   const ensureAudioContext = (): AudioContext | null => {
@@ -2193,82 +2237,115 @@ function LetsTalkAppContent() {
     e.preventDefault();
     if (!isDraftAvailable || cleanDraft.length < 3 || isSavingToCloud) return;
 
-    playTapSound(852, 1477);
-    setIsSavingToCloud(true);
+    const trimmedName = (
+      nameDraft.trim() ||
+      myName ||
+      firebaseUser?.displayName ||
+      'LetsTalk User'
+    ).slice(0, 60);
+    const trimmedBio = bioDraft.trim().slice(0, 150);
+    const oldUsername = sanitizeUsername(myUsername);
 
+    // Immediately update profile state & close full-screen Edit Profile on single click
+    const updatedRegistry = Array.from(
+      new Set([...takenUsernames.filter((u) => u !== oldUsername), cleanDraft])
+    );
+    setTakenUsernames(updatedRegistry);
+    saveTakenUsernamesRegistry(updatedRegistry);
+    setMyUsername(cleanDraft);
+    setMyName(trimmedName);
+    setMyBio(trimmedBio);
     try {
-      if (firebaseUser && cleanDraft !== myUsername) {
-        const checkSnap = await getDoc(doc(db, 'usernames', cleanDraft));
-        if (checkSnap.exists() && checkSnap.data()?.uid !== firebaseUser.uid) {
-          setCloudTakenMap((prev) => ({ ...prev, [cleanDraft]: true }));
-          const nextTaken = Array.from(new Set([...takenUsernames, cleanDraft]));
-          setTakenUsernames(nextTaken);
-          saveTakenUsernamesRegistry(nextTaken);
-          setIsSavingToCloud(false);
-          return;
+      localStorage.setItem(MY_USERNAME_STORAGE_KEY, cleanDraft);
+      localStorage.setItem('letstalk_my_bio_v1', trimmedBio);
+    } catch {
+      // Ignore storage errors
+    }
+    if (firebaseUser) {
+      saveCachedAuthProfile({
+        uid: firebaseUser.uid,
+        email: userEmail || firebaseUser.email || '',
+        name: trimmedName,
+        username: cleanDraft,
+        photoUrl: userPhotoUrl || firebaseUser.photoURL || null,
+      });
+    }
+    setUsernameSavedSuccess(false);
+    setShowUsernameModal(false);
+
+    pushAppNotification(
+      'Profile Updated',
+      `Your profile (${trimmedName} • @${cleanDraft}) has been saved.`,
+      'account'
+    );
+
+    if (!firebaseUser) return;
+
+    setIsSavingToCloud(true);
+    try {
+      const targetSnap = await getDoc(doc(db, 'usernames', cleanDraft));
+      if (targetSnap.exists() && targetSnap.data()?.uid !== firebaseUser.uid) {
+        setCloudTakenMap((prev) => ({ ...prev, [cleanDraft]: true }));
+        const nextTaken = Array.from(new Set([...updatedRegistry, cleanDraft]));
+        setTakenUsernames(nextTaken);
+        saveTakenUsernamesRegistry(nextTaken);
+        setMyUsername(oldUsername);
+        try {
+          localStorage.setItem(MY_USERNAME_STORAGE_KEY, oldUsername);
+        } catch {
+          // Ignore storage errors
         }
+        setIsSavingToCloud(false);
+        return;
+      }
 
-        const batch = writeBatch(db);
-        const oldUsername = sanitizeUsername(myUsername);
-        const displayName = (myName || firebaseUser.displayName || 'LetsTalk User').slice(0, 60);
+      const userDocSnap = await getDoc(doc(db, 'users', firebaseUser.uid));
+      const batch = writeBatch(db);
 
+      if (targetSnap.exists() && targetSnap.data()?.uid === firebaseUser.uid) {
+        batch.update(doc(db, 'usernames', cleanDraft), {
+          displayName: trimmedName,
+          bio: trimmedBio,
+          lastSeenAt: serverTimestamp(),
+        });
+      } else {
         batch.set(doc(db, 'usernames', cleanDraft), {
           uid: firebaseUser.uid,
           username: cleanDraft,
-          displayName,
+          displayName: trimmedName,
           photoUrl: (firebaseUser.photoURL || '').slice(0, 500),
+          bio: trimmedBio,
           isOnline: true,
           lastSeenAt: serverTimestamp(),
+          networkQuality: networkQualityRef.current,
           createdAt: serverTimestamp(),
         });
-
-        if (oldUsername && oldUsername !== cleanDraft) {
-          const oldSnap = await getDoc(doc(db, 'usernames', oldUsername));
-          if (oldSnap.exists() && oldSnap.data()?.uid === firebaseUser.uid) {
-            batch.delete(doc(db, 'usernames', oldUsername));
-          }
-        }
-
-        if (profileCreatedAt) {
-          batch.update(doc(db, 'users', firebaseUser.uid), {
-            username: cleanDraft,
-            displayName,
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          batch.set(doc(db, 'users', firebaseUser.uid), {
-            uid: firebaseUser.uid,
-            username: cleanDraft,
-            displayName,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        await batch.commit();
       }
 
-      const updatedRegistry = Array.from(
-        new Set([...takenUsernames.filter((u) => u !== myUsername), cleanDraft])
-      );
-      setTakenUsernames(updatedRegistry);
-      saveTakenUsernamesRegistry(updatedRegistry);
-      setMyUsername(cleanDraft);
-      try {
-        localStorage.setItem(MY_USERNAME_STORAGE_KEY, cleanDraft);
-      } catch {
-        // Ignore storage errors
+      if (oldUsername && oldUsername !== cleanDraft) {
+        const oldSnap = await getDoc(doc(db, 'usernames', oldUsername));
+        if (oldSnap.exists() && oldSnap.data()?.uid === firebaseUser.uid) {
+          batch.delete(doc(db, 'usernames', oldUsername));
+        }
       }
-      setUsernameSavedSuccess(true);
-      pushAppNotification(
-        'Username Updated',
-        `Your permanent LetsTalk handle is now @${cleanDraft}.`,
-        'account'
-      );
-      setTimeout(() => {
-        setUsernameSavedSuccess(false);
-        setShowUsernameModal(false);
-      }, 900);
+
+      if (userDocSnap.exists()) {
+        batch.update(doc(db, 'users', firebaseUser.uid), {
+          username: cleanDraft,
+          displayName: trimmedName,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(doc(db, 'users', firebaseUser.uid), {
+          uid: firebaseUser.uid,
+          username: cleanDraft,
+          displayName: trimmedName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `usernames/${cleanDraft}`);
     } finally {
@@ -2277,7 +2354,9 @@ function LetsTalkAppContent() {
   };
 
   const openClaimUsernameModal = () => {
+    setNameDraft(myName || 'LetsTalk User');
     setUsernameDraft(myUsername);
+    setBioDraft(myBio);
     setUsernameSavedSuccess(false);
     setShowUsernameModal(true);
   };
@@ -5881,13 +5960,21 @@ function LetsTalkAppContent() {
             >
               <div className="flex items-center justify-between px-1">
                 <h2 className="text-xl font-extrabold text-[#111827]">Your Profile</h2>
-                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 text-xs font-bold border border-emerald-200">
-                  <CloudCheck className="w-3.5 h-3.5" />
-                  <span>LetsTalk Identity</span>
-                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playTapSound();
+                    setActiveScreen('settings');
+                  }}
+                  title="Open Settings"
+                  aria-label="Open Settings"
+                  className="w-10 h-10 rounded-full bg-white hover:bg-blue-50 border border-blue-100 text-[#0066FF] flex items-center justify-center transition-colors cursor-pointer"
+                >
+                  <Settings className="w-5 h-5" />
+                </button>
               </div>
 
-              {/* Card 1: Profile & @username Card (Shows Sign In by default until user logs in; shows @username + direct Log Out after login) */}
+              {/* Card 1: Profile, Bio & Edit Profile Card */}
               <section className="bg-white rounded-[24px] p-5 border border-blue-100 space-y-4">
                 {!isGoogleConnected ? (
                   <>
@@ -5986,39 +6073,32 @@ function LetsTalkAppContent() {
                       </div>
                     </div>
 
+                    {/* Instagram-style Bio section */}
                     <div className="pt-3 border-t border-blue-50 space-y-3">
-                      <div className="text-xs font-medium text-[#526074]">
-                        Share your{' '}
-                        <span className="font-mono font-bold text-[#0066FF]">
-                          {formatUsername(myUsername)}
-                        </span>{' '}
-                        so friends can add and call you.
-                      </div>
+                      {myBio ? (
+                        <p className="text-sm font-medium text-[#1E293B] whitespace-pre-line break-words leading-relaxed">
+                          {myBio}
+                        </p>
+                      ) : (
+                        <p className="text-xs font-medium text-[#64748B]">
+                          No bio added yet. Tap Edit Profile to write your bio, name &amp; @username.
+                        </p>
+                      )}
 
-                      <div className="flex items-center justify-between gap-2.5 flex-wrap">
-                        <button
-                          type="button"
-                          onClick={openClaimUsernameModal}
-                          className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white text-xs font-bold cursor-pointer"
-                        >
-                          Change @username
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => setShowLogoutConfirmModal(true)}
-                          className="min-h-[42px] px-4 py-2 rounded-xl bg-white hover:bg-rose-50 border border-rose-200 text-rose-600 font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                        >
-                          <LogOut className="w-4 h-4" />
-                          <span>Log Out</span>
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={openClaimUsernameModal}
+                        className="w-full min-h-[42px] px-4 py-2 rounded-xl bg-[#0066FF] hover:bg-[#0055D4] text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        <span>Edit Profile</span>
+                      </button>
                     </div>
                   </>
                 )}
               </section>
 
-              {/* Open, Unboxed Notifications & Settings Rows inside Profile Section */}
+              {/* Open, Unboxed Notifications & Blocked Contacts Rows inside Profile Section */}
               <div className="pt-2 divide-y divide-slate-100">
                 <button
                   type="button"
@@ -6056,20 +6136,24 @@ function LetsTalkAppContent() {
                   type="button"
                   onClick={() => {
                     playTapSound();
-                    setActiveScreen('settings');
+                    setActiveScreen('blocked-contacts');
                   }}
                   className="w-full px-1 py-3.5 hover:bg-slate-50/70 flex items-center justify-between gap-3 transition-colors cursor-pointer"
                 >
                   <div className="flex items-center gap-3.5 min-w-0 text-left">
-                    <div className="w-9 h-9 text-[#0066FF] flex items-center justify-center shrink-0">
-                      <Settings className="w-5 h-5" />
+                    <div className="w-9 h-9 text-rose-600 flex items-center justify-center shrink-0">
+                      <Ban className="w-5 h-5" />
                     </div>
                     <div className="min-w-0">
                       <div className="text-[15px] font-bold text-[#111827] truncate">
-                        Settings
+                        Blocked Contacts
                       </div>
                       <div className="text-xs font-medium text-[#526074] truncate">
-                        Ringtone, call quality &amp; privacy policy
+                        {blockedUsernames.length === 0
+                          ? 'No blocked contacts'
+                          : `${blockedUsernames.length} blocked ${
+                              blockedUsernames.length === 1 ? 'contact' : 'contacts'
+                            }`}
                       </div>
                     </div>
                   </div>
@@ -7818,17 +7902,130 @@ function LetsTalkAppContent() {
                 </button>
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveScreen('main');
-                  setActiveTab('profile');
-                }}
-                className="w-full min-h-[52px] px-5 py-3 rounded-2xl bg-[#0066FF] hover:bg-[#0055D4] text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
-              >
-                <User className="w-4 h-4" />
-                <span>Open Profile (@username &amp; Google Login)</span>
-              </button>
+              {isGoogleConnected ? (
+                <button
+                  type="button"
+                  onClick={() => setShowLogoutConfirmModal(true)}
+                  className="w-full min-h-[52px] px-5 py-3 rounded-2xl bg-white hover:bg-rose-50 border border-rose-200 text-rose-600 font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Log Out</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveScreen('main');
+                    setActiveTab('profile');
+                  }}
+                  className="w-full min-h-[52px] px-5 py-3 rounded-2xl bg-[#0066FF] hover:bg-[#0055D4] text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  <User className="w-4 h-4" />
+                  <span>Open Profile to Sign In</span>
+                </button>
+              )}
+            </motion.div>
+          )}
+
+          {/* ======================================================
+              BLOCKED CONTACTS SCREEN (OPENED FROM PROFILE)
+             ====================================================== */}
+          {activeScreen === 'blocked-contacts' && (
+            <motion.div
+              key="screen-blocked-contacts"
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              className="max-w-xl mx-auto space-y-4"
+            >
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveScreen('main');
+                    setActiveTab('profile');
+                  }}
+                  className="min-w-[44px] min-h-[44px] rounded-xl bg-white border border-blue-100 hover:bg-blue-50 flex items-center justify-center text-[#0066FF] cursor-pointer"
+                >
+                  <ArrowLeft className="w-5 h-5" />
+                </button>
+                <div>
+                  <h2 className="text-xl font-extrabold text-[#111827]">Blocked Contacts</h2>
+                  <p className="text-xs font-medium text-[#526074]">
+                    {blockedUsernames.length === 0
+                      ? 'No contacts are currently blocked'
+                      : `${blockedUsernames.length} blocked ${
+                          blockedUsernames.length === 1 ? 'contact' : 'contacts'
+                        }`}
+                  </p>
+                </div>
+              </div>
+
+              {blockedUsernames.length === 0 ? (
+                <div className="bg-white rounded-[24px] p-8 border border-blue-100 text-center space-y-2.5">
+                  <div className="w-12 h-12 mx-auto rounded-2xl bg-slate-100 text-slate-500 flex items-center justify-center">
+                    <Ban className="w-6 h-6" />
+                  </div>
+                  <h3 className="text-base font-extrabold text-[#111827]">No Blocked Contacts</h3>
+                  <p className="text-xs font-medium text-[#526074] max-w-xs mx-auto">
+                    Contacts you block will appear here. Blocked contacts cannot call you on LetsTalk.
+                  </p>
+                </div>
+              ) : (
+                <div className="bg-white rounded-[24px] divide-y divide-blue-50 border border-blue-100 overflow-hidden">
+                  {blockedUsernames.map((blockedUname) => {
+                    const cleanUname = sanitizeUsername(blockedUname);
+                    const savedMatch = contacts.find(
+                      (c) => sanitizeUsername(c.username) === cleanUname
+                    );
+                    const displayName =
+                      savedMatch?.name ||
+                      contactDirectoryNames[cleanUname] ||
+                      formatDisplayNameFromUsername(cleanUname);
+                    const photoUrl = contactPhotos[cleanUname];
+                    const initial = (displayName.charAt(0) || cleanUname.charAt(0) || 'U').toUpperCase();
+
+                    return (
+                      <div
+                        key={cleanUname}
+                        className="p-4 flex items-center justify-between gap-3"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          {photoUrl ? (
+                            <img
+                              src={photoUrl}
+                              alt={displayName}
+                              referrerPolicy="no-referrer"
+                              className="w-11 h-11 rounded-full object-cover border border-slate-200 shrink-0"
+                            />
+                          ) : (
+                            <div className="w-11 h-11 rounded-full bg-slate-200 text-slate-700 font-extrabold text-base flex items-center justify-center shrink-0">
+                              {initial}
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <div className="text-sm font-extrabold text-[#111827] truncate">
+                              {displayName}
+                            </div>
+                            <div className="text-xs font-mono font-semibold text-[#64748B] truncate">
+                              {formatUsername(cleanUname)}
+                            </div>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => toggleBlockContact(cleanUname)}
+                          className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 text-xs font-bold transition-colors cursor-pointer shrink-0"
+                        >
+                          Unblock
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </motion.div>
           )}
 
@@ -9112,167 +9309,217 @@ function LetsTalkAppContent() {
 
 
       {/* ======================================================
-          CLAIM / CHANGE UNIQUE @USERNAME MODAL (LIVE CHECK)
+          FULL-SCREEN EDIT PROFILE PAGE (NAME, @USERNAME, BIO)
          ====================================================== */}
       <AnimatePresence>
         {showUsernameModal && (
-          <motion.div
-            key="username-modal-backdrop"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4"
+          <motion.form
+            key="edit-profile-fullscreen"
+            initial={{ opacity: 0, x: 24 }}
+            animate={{ opacity: 1, x: 0 }}
+            exit={{ opacity: 0, x: 24 }}
+            transition={{ duration: 0.18, ease: 'easeOut' }}
+            onSubmit={handleClaimUsername}
+            className="fixed inset-0 z-50 bg-[#EEF5FF] flex flex-col overflow-hidden"
           >
-            <motion.form
-              initial={{ opacity: 0, scale: 0.95, y: 10 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 10 }}
-              transition={{ duration: 0.18 }}
-              onSubmit={handleClaimUsername}
-              className="w-full max-w-md bg-white rounded-[28px] p-6 border border-blue-100 space-y-4"
-            >
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-10 h-10 rounded-2xl bg-[#EBF3FF] text-[#0066FF] flex items-center justify-center">
-                    <AtSign className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h3 className="text-lg font-extrabold text-[#111827]">
-                      Claim Unique @username
-                    </h3>
-                    <p className="text-xs font-medium text-[#526074]">
-                      Live availability check on LetsTalk
-                    </p>
-                  </div>
-                </div>
+            {/* Top Bar: Left Back Button, Center Title, Right Save Button */}
+            <header className="w-full bg-white/95 backdrop-blur-md border-b border-blue-100 shrink-0">
+              <div className="max-w-2xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+                {/* Left Corner: Back / Cancel Button */}
                 <button
                   type="button"
                   onClick={() => setShowUsernameModal(false)}
-                  className="w-9 h-9 rounded-full hover:bg-blue-50 flex items-center justify-center text-slate-500 cursor-pointer"
+                  aria-label="Back to Profile"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 -ml-1 rounded-xl text-[#111827] hover:bg-blue-50 active:scale-95 transition-all cursor-pointer font-bold text-sm"
                 >
-                  <X className="w-5 h-5" />
+                  <ArrowLeft className="w-5 h-5 text-[#111827]" />
+                  <span>Back</span>
                 </button>
-              </div>
 
-              <div className="space-y-2.5">
-                <label className="block text-xs font-bold text-slate-600">
-                  Choose Your @username (letters, numbers, underscore)
-                </label>
-                <div
-                  className={`px-3.5 py-3 rounded-2xl border flex items-center gap-2 transition-colors ${
-                    isDraftTaken
-                      ? 'bg-rose-50/60 border-rose-300'
-                      : isDraftAvailable
-                      ? 'bg-emerald-50/50 border-emerald-300'
-                      : 'bg-[#F5F9FF] border-blue-200'
+                {/* Center Title */}
+                <h2 className="text-base sm:text-lg font-extrabold text-[#111827] tracking-tight">
+                  Edit Profile
+                </h2>
+
+                {/* Right Corner: Single-Click Save Button */}
+                <button
+                  type="submit"
+                  disabled={!isDraftAvailable}
+                  className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl font-extrabold text-sm transition-all ${
+                    isDraftAvailable
+                      ? 'bg-[#0066FF] hover:bg-[#0055D4] active:scale-95 text-white cursor-pointer'
+                      : 'bg-slate-200 text-slate-400 cursor-not-allowed'
                   }`}
                 >
-                  <AtSign
-                    className={`w-5 h-5 shrink-0 ${
-                      isDraftTaken
-                        ? 'text-rose-600'
-                        : isDraftAvailable
-                        ? 'text-emerald-600'
-                        : 'text-[#0066FF]'
-                    }`}
-                  />
-                  <input
-                    type="text"
-                    value={cleanDraft}
-                    onChange={(e) => setUsernameDraft(sanitizeUsername(e.target.value))}
-                    placeholder="enter_username"
-                    autoFocus
-                    className="flex-1 min-w-0 bg-transparent text-base sm:text-lg font-extrabold font-mono text-[#111827] focus:outline-none"
-                  />
+                  <Check className="w-4 h-4 stroke-[2.5]" />
+                  <span>Save</span>
+                </button>
+              </div>
+            </header>
+
+            {/* Full-Screen Scrollable Form Body */}
+            <div className="flex-1 overflow-y-auto">
+              <div className="max-w-2xl mx-auto px-4 sm:px-6 py-6 space-y-5">
+                {/* Instagram-style Avatar Preview Card */}
+                <div className="bg-white rounded-[24px] p-5 border border-blue-100 flex items-center gap-4">
+                  {userPhotoUrl ? (
+                    <img
+                      src={userPhotoUrl}
+                      alt={nameDraft || myName}
+                      referrerPolicy="no-referrer"
+                      className="w-16 h-16 sm:w-20 sm:h-20 rounded-full object-cover border-2 border-[#0066FF] shrink-0"
+                    />
+                  ) : (
+                    <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-gradient-to-br from-[#3594FF] to-[#0055D4] flex items-center justify-center shrink-0">
+                      <User className="w-8 h-8 sm:w-9 sm:h-9 text-white fill-white" />
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="text-base sm:text-lg font-extrabold text-[#111827] truncate">
+                      {nameDraft.trim() || myName || 'LetsTalk User'}
+                    </div>
+                    <div className="text-xs sm:text-sm font-mono font-bold text-[#0066FF] truncate mt-0.5">
+                      @{cleanDraft || myUsername || 'username'}
+                    </div>
+                    {bioDraft.trim() && (
+                      <p className="text-xs text-[#475569] font-medium line-clamp-2 mt-1.5 break-words">
+                        {bioDraft.trim()}
+                      </p>
+                    )}
+                  </div>
                 </div>
 
-                {/* Live Availability Status Message */}
-                {isDraftTooShort && (
-                  <div className="flex items-center gap-2 text-xs font-bold text-amber-600 px-1">
-                    <AlertCircle className="w-4 h-4 shrink-0" />
-                    <span>Username must be at least 3 characters</span>
+                {/* Form Fields Container */}
+                <div className="bg-white rounded-[24px] p-5 sm:p-6 border border-blue-100 space-y-5">
+                  {/* 1. Edit Name */}
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-extrabold text-slate-600 uppercase tracking-wider">
+                      Name
+                    </label>
+                    <div className="px-4 py-3 rounded-2xl border border-blue-200 bg-[#F5F9FF] focus-within:border-[#0066FF] focus-within:bg-white flex items-center gap-2.5 transition-colors">
+                      <User className="w-4 h-4 text-[#0066FF] shrink-0" />
+                      <input
+                        type="text"
+                        value={nameDraft}
+                        maxLength={60}
+                        onChange={(e) => setNameDraft(e.target.value)}
+                        placeholder="Your display name"
+                        className="flex-1 min-w-0 bg-transparent text-sm sm:text-base font-bold text-[#111827] focus:outline-none"
+                      />
+                    </div>
                   </div>
-                )}
 
-                {cloudCheckingUsername && cleanDraft.length >= 3 && (
-                  <div className="flex items-center gap-2 text-xs font-bold text-[#0066FF] px-1">
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
-                    <span>Checking @{cleanDraft} on LetsTalk...</span>
-                  </div>
-                )}
-
-                {isDraftTaken && (
-                  <div className="rounded-2xl bg-rose-50 border border-rose-200 p-3 space-y-2">
-                    <div className="flex items-center gap-2 text-xs font-extrabold text-rose-600">
-                      <AlertCircle className="w-4 h-4 shrink-0" />
-                      <span>@{cleanDraft} is already taken by another user!</span>
+                  {/* 2. Edit @username */}
+                  <div className="space-y-2">
+                    <label className="block text-xs font-extrabold text-slate-600 uppercase tracking-wider">
+                      Username
+                    </label>
+                    <div
+                      className={`px-4 py-3 rounded-2xl border flex items-center gap-2.5 transition-colors ${
+                        isDraftTaken
+                          ? 'bg-rose-50/60 border-rose-300'
+                          : isDraftAvailable
+                          ? 'bg-emerald-50/50 border-emerald-300'
+                          : 'bg-[#F5F9FF] border-blue-200'
+                      }`}
+                    >
+                      <AtSign
+                        className={`w-4 h-4 shrink-0 ${
+                          isDraftTaken
+                            ? 'text-rose-600'
+                            : isDraftAvailable
+                            ? 'text-emerald-600'
+                            : 'text-[#0066FF]'
+                        }`}
+                      />
+                      <input
+                        type="text"
+                        value={cleanDraft}
+                        onChange={(e) => setUsernameDraft(sanitizeUsername(e.target.value))}
+                        placeholder="enter_username"
+                        className="flex-1 min-w-0 bg-transparent text-sm sm:text-base font-extrabold font-mono text-[#111827] focus:outline-none"
+                      />
                     </div>
 
-                    {usernameSuggestions.length > 0 && (
-                      <div className="space-y-1.5">
-                        <div className="text-[11px] font-semibold text-slate-600">
-                          Available suggestions you can claim:
+                    {/* Live Availability Status Message */}
+                    {isDraftTooShort && (
+                      <div className="flex items-center gap-2 text-xs font-bold text-amber-600 px-1">
+                        <AlertCircle className="w-4 h-4 shrink-0" />
+                        <span>Username must be at least 3 characters</span>
+                      </div>
+                    )}
+
+                    {cloudCheckingUsername && cleanDraft.length >= 3 && (
+                      <div className="flex items-center gap-2 text-xs font-bold text-[#0066FF] px-1">
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        <span>Checking @{cleanDraft} on LetsTalk...</span>
+                      </div>
+                    )}
+
+                    {isDraftTaken && (
+                      <div className="rounded-2xl bg-rose-50 border border-rose-200 p-3.5 space-y-2">
+                        <div className="flex items-center gap-2 text-xs font-extrabold text-rose-600">
+                          <AlertCircle className="w-4 h-4 shrink-0" />
+                          <span>@{cleanDraft} is already taken by another user!</span>
                         </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {usernameSuggestions.map((sug) => (
-                            <button
-                              key={sug}
-                              type="button"
-                              onClick={() => {
-                                playTapSound();
-                                setUsernameDraft(sug);
-                              }}
-                              className="px-2.5 py-1 rounded-lg bg-white hover:bg-[#EBF3FF] border border-blue-200 text-[#0066FF] text-xs font-mono font-bold cursor-pointer"
-                            >
-                              @{sug}
-                            </button>
-                          ))}
-                        </div>
+
+                        {usernameSuggestions.length > 0 && (
+                          <div className="space-y-1.5">
+                            <div className="text-[11px] font-semibold text-slate-600">
+                              Available suggestions you can claim:
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {usernameSuggestions.map((sug) => (
+                                <button
+                                  key={sug}
+                                  type="button"
+                                  onClick={() => setUsernameDraft(sug)}
+                                  className="px-2.5 py-1 rounded-lg bg-white hover:bg-[#EBF3FF] border border-blue-200 text-[#0066FF] text-xs font-mono font-bold cursor-pointer"
+                                >
+                                  @{sug}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {isDraftAvailable && (
+                      <div className="flex items-center gap-2 text-xs font-extrabold text-emerald-600 px-1">
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        <span>
+                          {isSameAsCurrent
+                            ? `@${cleanDraft} is your current locked username`
+                            : `@${cleanDraft} is available!`}
+                        </span>
                       </div>
                     )}
                   </div>
-                )}
 
-                {isDraftAvailable && (
-                  <div className="flex items-center gap-2 text-xs font-extrabold text-emerald-600 px-1">
-                    <CheckCircle2 className="w-4 h-4 shrink-0" />
-                    <span>
-                      {isSameAsCurrent
-                        ? `@${cleanDraft} is your current locked username`
-                        : `@${cleanDraft} is available!`}
-                    </span>
+                  {/* 3. Edit Bio */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="block text-xs font-extrabold text-slate-600 uppercase tracking-wider">
+                        Bio
+                      </label>
+                      <span className="text-xs font-bold text-slate-400">
+                        {bioDraft.length}/150
+                      </span>
+                    </div>
+                    <textarea
+                      rows={4}
+                      value={bioDraft}
+                      maxLength={150}
+                      onChange={(e) => setBioDraft(e.target.value.slice(0, 150))}
+                      placeholder="Write a bio about yourself..."
+                      className="w-full px-4 py-3 rounded-2xl border border-blue-200 bg-[#F5F9FF] focus:border-[#0066FF] focus:bg-white text-sm sm:text-base font-medium text-[#111827] placeholder:text-slate-400 focus:outline-none resize-none transition-colors"
+                    />
                   </div>
-                )}
+                </div>
               </div>
-
-              <button
-                type="submit"
-                disabled={!isDraftAvailable || isSavingToCloud}
-                className={`w-full min-h-[48px] rounded-xl font-extrabold text-sm flex items-center justify-center gap-2 transition-all ${
-                  isDraftAvailable && !isSavingToCloud
-                    ? 'bg-[#0066FF] hover:bg-[#0055D4] text-white cursor-pointer'
-                    : 'bg-slate-200 text-slate-400 cursor-not-allowed'
-                }`}
-              >
-                {usernameSavedSuccess ? (
-                  <>
-                    <Check className="w-4 h-4" />
-                    <span>Locked @{cleanDraft}!</span>
-                  </>
-                ) : isSavingToCloud ? (
-                  <>
-                    <RefreshCw className="w-4 h-4 animate-spin" />
-                    <span>Locking @{cleanDraft}...</span>
-                  </>
-                ) : (
-                  <>
-                    <Lock className="w-4 h-4" />
-                    <span>Claim &amp; Lock @{cleanDraft || 'username'}</span>
-                  </>
-                )}
-              </button>
-            </motion.form>
-          </motion.div>
+            </div>
+          </motion.form>
         )}
       </AnimatePresence>
 

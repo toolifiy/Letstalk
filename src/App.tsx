@@ -4521,6 +4521,14 @@ function LetsTalkAppContent() {
       existingEntry.dc = dc;
     }
 
+    dc.onopen = () => {
+      if (!firebaseUser) return;
+      const myOfferId = `p2p_offer_${firebaseUser.uid.slice(0, 12)}`;
+      const myAnsId = `p2p_ans_${firebaseUser.uid.slice(0, 12)}`;
+      deleteDoc(doc(db, 'chats', roomId, 'messages', myOfferId)).catch(() => {});
+      deleteDoc(doc(db, 'chats', roomId, 'messages', myAnsId)).catch(() => {});
+    };
+
     dc.onmessage = (event) => {
       try {
         const parsed = JSON.parse(String(event.data || '{}'));
@@ -4994,12 +5002,15 @@ function LetsTalkAppContent() {
             })
             .sort((a, b) => a.ts - b.ts);
 
-          // 1. Intercept any incoming WebRTC P2P DataChannel handshake signals
-          const p2pSignalDocs = allDocs.filter(
-            (m) => m.senderUid !== firebaseUser.uid && m.text.startsWith('__LT_P2P_SIGNAL__:')
-          );
-          p2pSignalDocs.forEach((sigDoc) => {
-            void handleIncomingChatP2PSignal(roomId, partnerUsername, sigDoc.id, sigDoc.text);
+          // 1. Intercept any incoming WebRTC P2P DataChannel handshake signals & auto-purge stale own signals (>25s)
+          const nowMs = Date.now();
+          allDocs.forEach((m) => {
+            if (!m.text.startsWith('__LT_P2P_SIGNAL__:')) return;
+            if (m.senderUid !== firebaseUser.uid) {
+              void handleIncomingChatP2PSignal(roomId, partnerUsername, m.id, m.text);
+            } else if (nowMs - m.ts > 25000) {
+              deleteDoc(doc(db, 'chats', roomId, 'messages', m.id)).catch(() => {});
+            }
           });
 
           // 2. Process non-signal documents
@@ -5071,6 +5082,17 @@ function LetsTalkAppContent() {
       return '';
     };
 
+    const syncActiveRoomVanishState = (roomId: string, remoteVanish: boolean) => {
+      if (activeChatRoomMetaRef.current?.roomId !== roomId) return;
+      setIsVanishMode((prev) => {
+        if (prev && !remoteVanish) {
+          setVanishMessages([]);
+          vanishMessageIdsRef.current = [];
+        }
+        return remoteVanish;
+      });
+    };
+
     const unsub1 = onSnapshot(
       q1,
       (snap) => {
@@ -5078,6 +5100,7 @@ function LetsTalkAppContent() {
         snap.docs.forEach((d) => {
           knownChatRoomIdsRef.current.add(d.id);
           const data = d.data();
+          syncActiveRoomVanishState(d.id, data.vanishMode === true);
           const partner = sanitizeUsername(String(data.user2Username || ''));
           if (partner) {
             if (data.user2Uid) {
@@ -5106,6 +5129,7 @@ function LetsTalkAppContent() {
         snap.docs.forEach((d) => {
           knownChatRoomIdsRef.current.add(d.id);
           const data = d.data();
+          syncActiveRoomVanishState(d.id, data.vanishMode === true);
           const partner = sanitizeUsername(String(data.user1Username || ''));
           if (partner) {
             if (data.user1Uid) {
@@ -5301,7 +5325,6 @@ function LetsTalkAppContent() {
     if (cleanMyUname.length < 3 || cleanPartnerUname.length < 3) return;
 
     let cancelled = false;
-    let unsubRoom: (() => void) | null = null;
 
     (async () => {
       try {
@@ -5327,24 +5350,8 @@ function LetsTalkAppContent() {
         activeChatRoomMetaRef.current = meta;
 
         // Immediately connect WebRTC P2P DataChannel in the background if partner is online anywhere on the website
+        // (Zero duplicate onSnapshot on roomRef — vanishMode is already synced via q1/q2 & P2P DataChannel!)
         void ensureChatP2PConnected(meta);
-
-        const roomRef = doc(db, 'chats', roomId);
-        unsubRoom = onSnapshot(
-          roomRef,
-          (snap) => {
-            if (cancelled || !snap.exists()) return;
-            const remoteVanish = snap.data()?.vanishMode === true;
-            setIsVanishMode((prev) => {
-              if (prev && !remoteVanish) {
-                setVanishMessages([]);
-                vanishMessageIdsRef.current = [];
-              }
-              return remoteVanish;
-            });
-          },
-          () => {}
-        );
       } catch {
         // Fallback smoothly to local saved threads
       }
@@ -5352,7 +5359,6 @@ function LetsTalkAppContent() {
 
     return () => {
       cancelled = true;
-      if (unsubRoom) unsubRoom();
       purgeVanishMessages(true);
       activeChatRoomMetaRef.current = null;
     };
